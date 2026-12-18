@@ -1,0 +1,16 @@
+[package]
+name = "wordle-solver-wasm"
+version = "0.1.0"
+edition = "2024"
+description = "Browser-side Wordle optimal-next-guess kernel for the static site"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

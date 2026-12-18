@@ -1,0 +1,6 @@
+.julia/
+wasm-solver/target/
+.DS_Store
+.chrome-*/
+__pycache__/
+*.pyc

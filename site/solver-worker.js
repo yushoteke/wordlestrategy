@@ -1,0 +1,207 @@
+/* Worker for the fully static Wordle solver.
+ *
+ * The WASM kernel computes the optimal next guess from the current candidate
+ * set.  It has no host imports; the worker stages data and history in linear
+ * memory and calls the exported `solve` function.
+ */
+
+const PATTERN_RADIX = [1, 3, 9, 27, 81];
+
+let kernelPromise = null;
+
+function fail(message) {
+  return new Error(message);
+}
+
+function decodeWord(words, id) {
+  const start = id * 5;
+  return String.fromCharCode(
+    words[start],
+    words[start + 1],
+    words[start + 2],
+    words[start + 3],
+    words[start + 4],
+  );
+}
+
+async function initialise() {
+  const [wordsResponse, answersResponse, wasmResponse] = await Promise.all([
+    fetch("./data/words.bin"),
+    fetch("./data/answers.bin"),
+    fetch("./solver.wasm"),
+  ]);
+
+  for (const response of [wordsResponse, answersResponse, wasmResponse]) {
+    if (!response.ok) {
+      throw fail(`Could not load ${response.url} (${response.status})`);
+    }
+  }
+
+  const [wordsBuffer, answersBuffer, wasmBuffer] = await Promise.all([
+    wordsResponse.arrayBuffer(),
+    answersResponse.arrayBuffer(),
+    wasmResponse.arrayBuffer(),
+  ]);
+
+  const words = new Uint8Array(wordsBuffer);
+  const answers = new Uint8Array(answersBuffer);
+  if (words.length % 5 !== 0) {
+    throw fail("words.bin has an invalid length");
+  }
+  const wordCount = words.length / 5;
+  const maskBytes = Math.ceil(wordCount / 8);
+  if (wordCount === 0 || wordCount > 65535) {
+    throw fail("words.bin has an unsupported word count");
+  }
+  if (answers.length !== maskBytes) {
+    throw fail("answers.bin does not match words.bin");
+  }
+
+  const { instance } = await WebAssembly.instantiate(wasmBuffer, {});
+  const exports = instance.exports;
+  for (const name of ["memory", "alloc_bytes", "free_bytes", "solve"]) {
+    if (!(name in exports)) {
+      throw fail(`solver.wasm is missing export ${name}`);
+    }
+  }
+
+  const wordsPointer = exports.alloc_bytes(words.length);
+  if (wordsPointer === 0) {
+    throw fail("could not allocate the word table");
+  }
+  new Uint8Array(exports.memory.buffer, wordsPointer, words.length).set(words);
+
+  const answersPointer = exports.alloc_bytes(answers.length);
+  if (answersPointer === 0) {
+    throw fail("could not allocate the answer mask");
+  }
+  new Uint8Array(exports.memory.buffer, answersPointer, answers.length).set(answers);
+
+  return { exports, words, wordCount, wordsPointer, answersPointer };
+}
+
+function getKernel() {
+  if (kernelPromise === null) {
+    kernelPromise = initialise().catch((error) => {
+      kernelPromise = null;
+      throw error;
+    });
+  }
+  return kernelPromise;
+}
+
+// Start loading the word data and WASM as soon as the worker is created so
+// the first click does not pay for the network round trips.
+getKernel()
+  .then(() => self.postMessage({ type: "ready" }))
+  .catch((error) => self.postMessage({ type: "fatal", error: String(error) }));
+
+function encodeHistory(history) {
+  if (!Array.isArray(history)) {
+    throw fail("history must be an array");
+  }
+
+  const encoded = new Uint8Array(history.length * 6);
+  for (let rowIndex = 0; rowIndex < history.length; rowIndex += 1) {
+    const row = history[rowIndex];
+    const word = row && row.word;
+    const colors = row && row.colors;
+    if (typeof word !== "string" || word.length !== 5) {
+      throw fail("each history word must have five letters");
+    }
+    if (!Array.isArray(colors) || colors.length !== 5) {
+      throw fail("each history row must have five colors");
+    }
+
+    let patternCode = 0;
+    for (let i = 0; i < 5; i += 1) {
+      const code = word.charCodeAt(i);
+      if (code < 97 || code > 122) {
+        throw fail("history words must be lowercase ASCII letters");
+      }
+      const color = colors[i];
+      if (color !== 1 && color !== 2 && color !== 3) {
+        throw fail("history colors must be 1, 2, or 3");
+      }
+      encoded[rowIndex * 6 + i] = code;
+      patternCode += (color - 1) * PATTERN_RADIX[i];
+    }
+    encoded[rowIndex * 6 + 5] = patternCode;
+  }
+  return encoded;
+}
+
+function solve(message) {
+  const kernel = message.kernel;
+
+  const history = encodeHistory(message.history || []);
+  const historyPointer = kernel.exports.alloc_bytes(history.length);
+  if (historyPointer === 0) {
+    throw fail("could not allocate the history buffer");
+  }
+
+  try {
+    if (history.length > 0) {
+      new Uint8Array(kernel.exports.memory.buffer, historyPointer, history.length).set(history);
+    }
+
+    const packed = kernel.exports.solve(
+      kernel.wordsPointer,
+      kernel.wordCount,
+      kernel.answersPointer,
+      historyPointer,
+      history.length,
+    );
+    const status = packed & 0x0f;
+    const widened = (packed & 0x10) !== 0;
+    const guessId = ((packed >>> 8) & 0xffff) - 1;
+
+    if (status === 0 && guessId >= 0) {
+      return {
+        ok: true,
+        guess: decodeWord(kernel.words, guessId),
+        guessId,
+        widened,
+        cost: kernel.exports.last_cost(),
+      };
+    }
+
+    if (status === 1) {
+      return {
+        ok: false,
+        error: "These clues do not match any word in the full word list.",
+        status: "no_match",
+      };
+    }
+
+    return {
+      ok: false,
+      error: "The solver could not process that clue history.",
+      status: "invalid",
+    };
+  } finally {
+    kernel.exports.free_bytes(historyPointer, history.length);
+  }
+}
+
+self.onmessage = async (event) => {
+  const message = event.data;
+  if (!message || message.type !== "solve") {
+    return;
+  }
+
+  const id = message.id;
+  try {
+    const kernel = await getKernel();
+    const result = solve({ ...message, kernel });
+    self.postMessage({ type: "result", id, ...result });
+  } catch (error) {
+    self.postMessage({
+      type: "result",
+      id,
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+      status: "fatal",
+    });
+  }
+};
