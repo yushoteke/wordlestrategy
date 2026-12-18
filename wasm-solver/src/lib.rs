@@ -434,8 +434,24 @@ fn fast_opt(
 
 const TOP_GUESSES: usize = 5;
 
+#[inline]
+fn compare_rank(
+    left_cost: f64,
+    left_id: u32,
+    right_cost: f64,
+    right_id: u32,
+    levels: &[u8],
+) -> std::cmp::Ordering {
+    left_cost
+        .partial_cmp(&right_cost)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| levels[left_id as usize].cmp(&levels[right_id as usize]))
+        .then(left_id.cmp(&right_id))
+}
+
 /// Like `fast_opt`, but returns up to `top_k` root guesses ordered by expected
-/// cost.  Recursive subproblems still use the single-best solver.
+/// cost, then SCOWL source level, then word id.  Recursive subproblems still
+/// use the single-best solver.
 fn fast_opt_top(
     state: Vec<u16>,
     pool: &[u16],
@@ -446,6 +462,7 @@ fn fast_opt_top(
     guess_rank: &[u16],
     all_candidates_in_pool: bool,
     top_k: usize,
+    levels: &[u8],
     root_mask: Option<&[u8]>,
     no_al_prune: bool,
     memo: &mut Memo,
@@ -638,10 +655,7 @@ fn fast_opt_top(
         if !aborted && (top.len() < top_k || partial <= threshold + EPS) {
             top.push((partial, guess_globals[column as usize], column));
             top.sort_unstable_by(|left, right| {
-                left.0
-                    .partial_cmp(&right.0)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(left.2.cmp(&right.2))
+                compare_rank(left.0, left.1, right.0, right.1, levels)
             });
             top.truncate(top_k);
         }
@@ -701,6 +715,8 @@ pub extern "C" fn last_cost() -> f64 {
 /// * `tier40_ptr` / `tier70_ptr`: bitsets of `ceil(word_count / 8)` bytes
 ///   marking the SCOWL size-40 and size-70 words.  The size-80 tier is the
 ///   entire word table.
+/// * `levels_ptr`: `word_count` bytes giving each word's smallest SCOWL source
+///   size.  Lower values are more common and break expected-cost ties.
 /// * `history_ptr` / `history_len`: 6-byte entries: five ASCII letters and
 ///   the base-3 pattern code (green = 0, yellow = 1, grey = 2).
 /// * `out_ptr` / `out_capacity`: destination for global word ids, up to
@@ -721,6 +737,7 @@ pub unsafe extern "C" fn solve(
     word_count: u32,
     tier40_ptr: *const u8,
     tier70_ptr: *const u8,
+    levels_ptr: *const u8,
     history_ptr: *const u8,
     history_len: u32,
     out_ptr: *mut u32,
@@ -729,6 +746,7 @@ pub unsafe extern "C" fn solve(
     if words_ptr.is_null()
         || tier40_ptr.is_null()
         || tier70_ptr.is_null()
+        || levels_ptr.is_null()
         || out_ptr.is_null()
         || out_capacity == 0
         || word_count == 0
@@ -745,6 +763,7 @@ pub unsafe extern "C" fn solve(
     let words = unsafe { std::slice::from_raw_parts(words_ptr, n * 5) };
     let tier40 = unsafe { std::slice::from_raw_parts(tier40_ptr, mask_bytes) };
     let tier70 = unsafe { std::slice::from_raw_parts(tier70_ptr, mask_bytes) };
+    let levels = unsafe { std::slice::from_raw_parts(levels_ptr, n) };
     let history = if history_len == 0 {
         &[][..]
     } else {
@@ -820,6 +839,7 @@ pub unsafe extern "C" fn solve(
         &guess_rank,
         all_candidates_in_pool,
         top_k,
+        levels,
         None,
         false,
         &mut memo,
@@ -850,6 +870,7 @@ pub unsafe extern "C" fn solve(
             &guess_rank,
             all_candidates_in_pool,
             top_k,
+            levels,
             Some(&candidate_mask),
             true,
             &mut memo,
@@ -871,12 +892,8 @@ pub unsafe extern "C" fn solve(
             })
             .collect();
         merged.extend(candidate_results);
-        merged.sort_unstable_by(|left, right| {
-            left.0
-                .partial_cmp(&right.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(left.1.cmp(&right.1))
-        });
+        merged
+            .sort_unstable_by(|left, right| compare_rank(left.0, left.1, right.0, right.1, levels));
         merged.truncate(top_k);
 
         if !merged

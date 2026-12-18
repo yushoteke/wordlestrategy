@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the compact word table and tier masks for the static site.
+"""Build the compact word table, tier masks, and source levels for the site.
 
 The site uses SCOWL size 40 candidates first, widens to size 70, and finally
 widens to size 80.  Size 70 supplies the allowed guesses while candidates are
@@ -11,6 +11,11 @@ Format (no headers):
     words.bin    all SCOWL size-80 words, five lowercase ASCII bytes each
     tier40.bin   one bitset, ceil(N / 8) bytes; bit i marks a size-40 word
     tier70.bin   one bitset, ceil(N / 8) bytes; bit i marks a size-70 word
+    level.bin    one byte per word: its SCOWL source level
+
+The source levels come from scowl_80_levels.txt, one integer per line in the
+same order as scowl_80.txt.  Lower levels are more common and are used only to
+break expected-cost ties.
 
 Bit i lives in byte i // 8 at bit position i % 8.
 """
@@ -27,7 +32,9 @@ DEFAULT_OUT = ROOT / "site" / "data"
 TIER40_WORDS = "scowl_40.txt"
 TIER70_WORDS = "scowl_70.txt"
 TIER80_WORDS = "scowl_80.txt"
+LEVELS_FILE = "scowl_80_levels.txt"
 SOURCE_FILES = (TIER40_WORDS, TIER70_WORDS, TIER80_WORDS)
+VALID_LEVELS = (10, 20, 35, 40, 50, 55, 60, 70, 80)
 
 
 def read_words(path: Path) -> list[str]:
@@ -58,6 +65,27 @@ def build_mask(word_ids: dict[str, int], words: set[str], mask_bytes: int) -> by
     return bytes(result)
 
 
+def read_levels(path: Path, expected_count: int) -> list[int]:
+    levels: list[int] = []
+    for line_number, raw in enumerate(path.read_text().splitlines(), 1):
+        text = raw.strip()
+        if not text:
+            raise ValueError(f"{path}:{line_number}: missing source level")
+        try:
+            level = int(text)
+        except ValueError as error:
+            raise ValueError(f"{path}:{line_number}: invalid source level {text!r}") from error
+        if level not in VALID_LEVELS:
+            raise ValueError(f"{path}:{line_number}: invalid source level {level}")
+        levels.append(level)
+
+    if len(levels) != expected_count:
+        raise ValueError(
+            f"{path}: expected {expected_count} levels, found {len(levels)}"
+        )
+    return levels
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT)
@@ -80,6 +108,19 @@ def main() -> None:
     mask_bytes = (len(all_words) + 7) // 8
     tier40 = build_mask(word_ids, tiers[40], mask_bytes)
     tier70 = build_mask(word_ids, tiers[70], mask_bytes)
+    levels = read_levels(args.source_dir / LEVELS_FILE, len(all_words))
+
+    # The source level must be consistent with the three solver tiers.
+    for word_id, word in enumerate(all_words):
+        level = levels[word_id]
+        if word in tiers[40]:
+            minimum, maximum = 10, 40
+        elif word in tiers[70]:
+            minimum, maximum = 41, 70
+        else:
+            minimum, maximum = 71, 80
+        if not minimum <= level <= maximum:
+            raise ValueError(f"{word}: source level {level} is inconsistent with its tier")
 
     words_blob = "".join(all_words).encode("ascii")
     assert len(words_blob) == len(all_words) * 5
@@ -89,10 +130,12 @@ def main() -> None:
     (out_dir / "words.bin").write_bytes(words_blob)
     (out_dir / "tier40.bin").write_bytes(tier40)
     (out_dir / "tier70.bin").write_bytes(tier70)
+    (out_dir / "level.bin").write_bytes(bytes(levels))
 
     print(f"wrote {out_dir / 'words.bin'}: {len(all_words)} words, {len(words_blob)} bytes")
     print(f"wrote {out_dir / 'tier40.bin'}: {len(tiers[40])} words, {len(tier40)} bytes")
     print(f"wrote {out_dir / 'tier70.bin'}: {len(tiers[70])} words, {len(tier70)} bytes")
+    print(f"wrote {out_dir / 'level.bin'}: {len(levels)} bytes")
     for tier in (40, 70, 80):
         print(f"  SCOWL size {tier}: {len(tiers[tier])} words")
 

@@ -26,29 +26,32 @@ function decodeWord(words, id) {
 }
 
 async function initialise() {
-  const [wordsResponse, tier40Response, tier70Response, wasmResponse] = await Promise.all([
+  const [wordsResponse, tier40Response, tier70Response, levelResponse, wasmResponse] = await Promise.all([
     fetch("./data/words.bin"),
     fetch("./data/tier40.bin"),
     fetch("./data/tier70.bin"),
+    fetch("./data/level.bin"),
     fetch("./solver.wasm"),
   ]);
 
-  for (const response of [wordsResponse, tier40Response, tier70Response, wasmResponse]) {
+  for (const response of [wordsResponse, tier40Response, tier70Response, levelResponse, wasmResponse]) {
     if (!response.ok) {
       throw fail(`Could not load ${response.url} (${response.status})`);
     }
   }
 
-  const [wordsBuffer, tier40Buffer, tier70Buffer, wasmBuffer] = await Promise.all([
+  const [wordsBuffer, tier40Buffer, tier70Buffer, levelBuffer, wasmBuffer] = await Promise.all([
     wordsResponse.arrayBuffer(),
     tier40Response.arrayBuffer(),
     tier70Response.arrayBuffer(),
+    levelResponse.arrayBuffer(),
     wasmResponse.arrayBuffer(),
   ]);
 
   const words = new Uint8Array(wordsBuffer);
   const tier40 = new Uint8Array(tier40Buffer);
   const tier70 = new Uint8Array(tier70Buffer);
+  const levels = new Uint8Array(levelBuffer);
   if (words.length % 5 !== 0) {
     throw fail("words.bin has an invalid length");
   }
@@ -59,6 +62,9 @@ async function initialise() {
   }
   if (tier40.length !== maskBytes || tier70.length !== maskBytes) {
     throw fail("tier masks do not match words.bin");
+  }
+  if (levels.length !== wordCount) {
+    throw fail("level.bin does not match words.bin");
   }
 
   const { instance } = await WebAssembly.instantiate(wasmBuffer, {});
@@ -87,6 +93,12 @@ async function initialise() {
   }
   new Uint8Array(exports.memory.buffer, tier70Pointer, tier70.length).set(tier70);
 
+  const levelsPointer = exports.alloc_bytes(levels.length);
+  if (levelsPointer === 0) {
+    throw fail("could not allocate the SCOWL source levels");
+  }
+  new Uint8Array(exports.memory.buffer, levelsPointer, levels.length).set(levels);
+
   const outputPointer = exports.alloc_bytes(TOP_GUESSES * 4);
   if (outputPointer === 0) {
     throw fail("could not allocate the guess output buffer");
@@ -99,6 +111,7 @@ async function initialise() {
     wordsPointer,
     tier40Pointer,
     tier70Pointer,
+    levelsPointer,
     outputPointer,
   };
 }
@@ -173,6 +186,7 @@ function solve(message) {
       kernel.wordCount,
       kernel.tier40Pointer,
       kernel.tier70Pointer,
+      kernel.levelsPointer,
       historyPointer,
       history.length,
       kernel.outputPointer,

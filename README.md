@@ -10,6 +10,8 @@ The three files are five-letter lowercase ASCII words from the SCOWL word catego
 - `scowl_70.txt` — 6,475 words
 - `scowl_80.txt` — 11,142 words
 
+`scowl_80_levels.txt` has one line per `scowl_80.txt` word. Each line is that word's smallest SCOWL source level (10, 20, 35, 40, 50, 55, 60, 70, or 80); lower levels are more common. It is used only as a secondary tie-breaker when expected costs are equal.
+
 The online solver starts with size 40 candidate answers and size 70 allowed guesses. If no size 40 candidate matches the clues, it widens the candidates to size 70; if no size 70 candidate matches, it widens both candidates and guesses to size 80.
 
 SCOWL's licence permits use, modification, and distribution with the accompanying copyright and permission notice; see [SCOWL-COPYRIGHT.txt](SCOWL-COPYRIGHT.txt) (a copy is also served with the site). The lists are included without any warranty.
