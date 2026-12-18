@@ -1,6 +1,6 @@
 const COLOR_CYCLE = ["grey", "green", "yellow"];
 const ENUM_VALUE = { grey: 3, green: 1, yellow: 2 };
-const FIRST_GUESS = "tares";
+const INITIAL_GUESSES = ["tares", "salet", "tales", "tores", "lanes"];
 
 let rows = [];
 let focusedIdx = -1;
@@ -9,7 +9,7 @@ let requestId = 0;
 let fatalShown = false;
 
 const rowsEl = document.getElementById("rows");
-const optimalEl = document.getElementById("optimal");
+const choicesEl = document.getElementById("choices");
 const statusEl = document.getElementById("status");
 const nextBtn = document.getElementById("nextBtn");
 const resetBtn = document.getElementById("resetBtn");
@@ -110,7 +110,7 @@ function onWorkerMessage(event) {
     return;
   }
 
-  optimalEl.textContent = message.guess.toUpperCase();
+  renderChoices(message.guesses || []);
   rows.forEach((row) => {
     row.frozen = true;
   });
@@ -172,15 +172,25 @@ function onReset() {
   nextBtn.disabled = false;
   rows = [makeRow()];
   focusedIdx = -1;
-  optimalEl.textContent = FIRST_GUESS.toUpperCase();
+  renderChoices(INITIAL_GUESSES);
   setStatus("");
   render();
 }
 
-function onOptimalClick() {
+function renderChoices(words) {
+  choicesEl.replaceChildren();
+  words.slice(0, 5).forEach((word) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "choice";
+    button.textContent = word.toUpperCase();
+    button.addEventListener("click", () => onChoiceClick(word));
+    choicesEl.appendChild(button);
+  });
+}
+
+function onChoiceClick(word) {
   if (busy) return;
-  const word = optimalEl.textContent.trim().toLowerCase();
-  if (!/^[a-z]{5}$/.test(word)) return;
   const active = rows[rows.length - 1];
   if (!active || active.frozen) return;
   active.letters = word.split("");
@@ -190,7 +200,5 @@ function onOptimalClick() {
 
 nextBtn.addEventListener("click", onNext);
 resetBtn.addEventListener("click", onReset);
-optimalEl.addEventListener("click", onOptimalClick);
-optimalEl.title = "Click to fill into the active row";
 
 onReset();

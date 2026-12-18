@@ -7,8 +7,8 @@
 //! `solve` returns a packed i32:
 //!
 //!   bits 0..3   status (0 = ok, 1 = no matching words, 2 = invalid input)
-//!   bit  4      widened (the selected candidate set was empty)
-//!   bits 8..23  chosen global word id + 1 (0 when there is no guess)
+//!   bit  4      widened (the candidate set was empty)
+//!   bits 8..15  number of guess ids written to the output buffer
 
 #![allow(clippy::needless_range_loop)]
 
@@ -444,14 +444,211 @@ fn fast_opt(
     value
 }
 
-fn pack_result(status: i32, widened: bool, guess: Option<u32>) -> i32 {
+const TOP_GUESSES: usize = 5;
+
+/// Like `fast_opt`, but returns up to `top_k` root guesses ordered by expected
+/// cost.  Recursive subproblems still use the single-best solver.
+fn fast_opt_top(
+    state: Vec<u16>,
+    pool: &[u16],
+    table: &[u8],
+    a: usize,
+    candidate_globals: &[u32],
+    guess_globals: &[u32],
+    guess_rank: &[u16],
+    all_candidates_in_pool: bool,
+    top_k: usize,
+    memo: &mut Memo,
+) -> Vec<(f64, u32)> {
+    let n = state.len();
+    if n == 0 || top_k == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![(1.0, candidate_globals[state[0] as usize])];
+    }
+
+    let nf = n as f64;
+    let m = pool.len();
+    if m == 0 {
+        return vec![(1.0, candidate_globals[state[0] as usize])];
+    }
+
+    let mut sumsqs = vec![0u32; m];
+    let mut bucket_count = vec![0u16; m];
+    let mut has_green = vec![false; m];
+    let mut counts = [0u16; PATTERN_COUNT];
+
+    let mut informative: Vec<usize> = Vec::with_capacity(m);
+    let mut min_al = f64::INFINITY;
+
+    for (j, &column) in pool.iter().enumerate() {
+        counts.fill(0);
+        let mut buckets = 0u16;
+        let mut sumsq = 0u32;
+        let base = column as usize * a;
+
+        for &row in &state {
+            let code = table[base + row as usize] as usize;
+            let previous = counts[code];
+            if previous == 0 {
+                buckets += 1;
+            }
+            sumsq += u32::from(previous) * 2 + 1;
+            counts[code] = previous + 1;
+        }
+
+        sumsqs[j] = sumsq;
+        bucket_count[j] = buckets;
+        has_green[j] = counts[0] > 0;
+
+        if buckets > 1 {
+            informative.push(j);
+            let al = f64::from(sumsq) / nf;
+            if al < min_al {
+                min_al = al;
+            }
+        }
+    }
+
+    if informative.is_empty() {
+        return vec![(1.0, candidate_globals[state[0] as usize])];
+    }
+
+    let filtered_pool: Vec<u16> = informative.iter().map(|&j| pool[j]).collect();
+
+    let mut kept: Vec<usize> = informative
+        .iter()
+        .copied()
+        .filter(|&j| {
+            let al = f64::from(sumsqs[j]) / nf;
+            !(min_al < al * RATIO)
+        })
+        .collect();
+
+    if kept.is_empty() {
+        return vec![(1.0, candidate_globals[state[0] as usize])];
+    }
+
+    let mut lower_bounds = vec![0.0f64; m];
+    for &j in &kept {
+        let delta = if has_green[j] { 1 } else { 0 };
+        lower_bounds[j] = 1.0 + (2.0 * nf - f64::from(bucket_count[j]) - f64::from(delta)) / nf;
+    }
+
+    kept.sort_unstable_by(|&left, &right| {
+        lower_bounds[left]
+            .partial_cmp(&lower_bounds[right])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(left.cmp(&right))
+    });
+
+    let mut buckets: Vec<Vec<u16>> = (0..PATTERN_COUNT).map(|_| Vec::new()).collect();
+    let mut used: Vec<u16> = Vec::new();
+    let mut top: Vec<(f64, u32, u16)> = Vec::new();
+
+    for &j in &kept {
+        let threshold = if top.len() < top_k {
+            f64::INFINITY
+        } else {
+            top[top_k - 1].0
+        };
+        if lower_bounds[j] > threshold + EPS {
+            continue;
+        }
+
+        let column = pool[j];
+        let base = column as usize * a;
+        used.clear();
+
+        for &row in &state {
+            let code = table[base + row as usize] as usize;
+            if buckets[code].is_empty() {
+                used.push(code as u16);
+            }
+            buckets[code].push(row);
+        }
+
+        let all_green = buckets[0].len();
+        let non_green_count = n - all_green;
+        let non_green_buckets = used.len() - if all_green > 0 { 1 } else { 0 };
+        let mut remaining_lb =
+            (2.0 * non_green_count as f64 - non_green_buckets as f64) / nf;
+        let mut partial = 1.0;
+        let mut aborted = false;
+
+        used.sort_unstable_by(|&left, &right| {
+            buckets[right as usize]
+                .len()
+                .cmp(&buckets[left as usize].len())
+                .then(left.cmp(&right))
+        });
+
+        for &code in &used {
+            if code == 0 {
+                continue;
+            }
+            if partial + remaining_lb > threshold + EPS {
+                aborted = true;
+                break;
+            }
+
+            let bucket = &buckets[code as usize];
+            let k = bucket.len();
+            let kf = k as f64;
+            let bucket_lb = (kf / nf) * (2.0 - 1.0 / kf);
+
+            let sub: Vec<u16> = bucket.clone();
+            let (sub_cost, _) = fast_opt(
+                sub,
+                &filtered_pool,
+                table,
+                a,
+                candidate_globals,
+                guess_globals,
+                guess_rank,
+                all_candidates_in_pool,
+                memo,
+            );
+
+            partial += (kf / nf) * sub_cost;
+            remaining_lb -= bucket_lb;
+
+            if partial + remaining_lb > threshold + EPS {
+                aborted = true;
+                break;
+            }
+        }
+
+        for &code in &used {
+            buckets[code as usize].clear();
+        }
+
+        if !aborted && (top.len() < top_k || partial <= threshold + EPS) {
+            top.push((partial, guess_globals[column as usize], column));
+            top.sort_unstable_by(|left, right| {
+                left.0
+                    .partial_cmp(&right.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(left.2.cmp(&right.2))
+            });
+            top.truncate(top_k);
+        }
+    }
+
+    if top.is_empty() {
+        return vec![(1.0, candidate_globals[state[0] as usize])];
+    }
+
+    top.into_iter().map(|(cost, guess, _)| (cost, guess)).collect()
+}
+
+fn pack_result(status: i32, widened: bool, count: usize) -> i32 {
     let mut packed = status & 0x0f;
     if widened {
         packed |= 0x10;
     }
-    if let Some(guess) = guess {
-        packed |= (((guess + 1) & 0xffff) as i32) << 8;
-    }
+    packed |= ((count & 0xff) as i32) << 8;
     packed
 }
 
@@ -459,7 +656,7 @@ fn pack_result(status: i32, widened: bool, guess: Option<u32>) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn alloc_bytes(len: usize) -> *mut u8 {
     let size = len.max(1);
-    match Layout::from_size_align(size, 1) {
+    match Layout::from_size_align(size, 4) {
         Ok(layout) => unsafe { raw_alloc(layout) },
         Err(_) => null_mut(),
     }
@@ -473,7 +670,7 @@ pub unsafe extern "C" fn free_bytes(ptr: *mut u8, len: usize) {
         return;
     }
     let size = len.max(1);
-    if let Ok(layout) = Layout::from_size_align(size, 1) {
+    if let Ok(layout) = Layout::from_size_align(size, 4) {
         unsafe { raw_dealloc(ptr, layout) };
     }
 }
@@ -484,15 +681,17 @@ pub extern "C" fn last_cost() -> f64 {
     f64::from_bits(LAST_COST_BITS.load(Ordering::Relaxed))
 }
 
-/// Solve one Wordle state.
+/// Solve one Wordle state and write up to five guesses to `out_ptr`.
 ///
 /// * `words_ptr`: `word_count * 5` bytes, sorted lowercase words (SCOWL 80).
 /// * `answers_ptr`: one bitset of `ceil(word_count / 8)` bytes marking the
 ///   candidate answers (SCOWL 40). All words are allowed as guesses.
 /// * `history_ptr` / `history_len`: 6-byte entries: five ASCII letters and
 ///   the base-3 pattern code (green = 0, yellow = 1, grey = 2).
+/// * `out_ptr` / `out_capacity`: destination for global word ids, up to
+///   `TOP_GUESSES`.
 ///
-/// Returns a packed status/word value as documented at the top of this file.
+/// Returns a packed status/count value as documented at the top of this file.
 ///
 /// # Safety
 /// The pointers must be valid for the stated lengths for the duration of the
@@ -504,12 +703,20 @@ pub unsafe extern "C" fn solve(
     answers_ptr: *const u8,
     history_ptr: *const u8,
     history_len: u32,
+    out_ptr: *mut u32,
+    out_capacity: u32,
 ) -> i32 {
-    if words_ptr.is_null() || answers_ptr.is_null() || word_count == 0 || word_count > 65535 {
-        return pack_result(STATUS_INVALID, false, None);
+    if words_ptr.is_null()
+        || answers_ptr.is_null()
+        || out_ptr.is_null()
+        || out_capacity == 0
+        || word_count == 0
+        || word_count > 65535
+    {
+        return pack_result(STATUS_INVALID, false, 0);
     }
     if history_len % 6 != 0 || (history_len > 0 && history_ptr.is_null()) {
-        return pack_result(STATUS_INVALID, false, None);
+        return pack_result(STATUS_INVALID, false, 0);
     }
 
     let n = word_count as usize;
@@ -521,12 +728,13 @@ pub unsafe extern "C" fn solve(
     } else {
         unsafe { std::slice::from_raw_parts(history_ptr, history_len as usize) }
     };
+    let top_k = (out_capacity as usize).min(TOP_GUESSES);
 
     for entry in history.chunks_exact(6) {
         if entry[5] >= PATTERN_COUNT as u8
             || entry[..5].iter().any(|&byte| !(b'a'..=b'z').contains(&byte))
         {
-            return pack_result(STATUS_INVALID, false, None);
+            return pack_result(STATUS_INVALID, false, 0);
         }
     }
 
@@ -537,7 +745,7 @@ pub unsafe extern "C" fn solve(
         candidates = filter_candidates(words, history, n, None);
         if candidates.is_empty() {
             LAST_COST_BITS.store(f64::NAN.to_bits(), Ordering::Relaxed);
-            return pack_result(STATUS_NO_MATCH, widened, None);
+            return pack_result(STATUS_NO_MATCH, widened, 0);
         }
     }
     let guess_pool: Vec<u32> = (0..n as u32).collect();
@@ -545,7 +753,7 @@ pub unsafe extern "C" fn solve(
     let a = candidates.len();
     let g = guess_pool.len();
     if a == 0 || g == 0 || a > 65535 || g > 65535 {
-        return pack_result(STATUS_INVALID, widened, None);
+        return pack_result(STATUS_INVALID, widened, 0);
     }
 
     let table = build_pattern_table(words, &candidates, &guess_pool);
@@ -562,7 +770,7 @@ pub unsafe extern "C" fn solve(
     let root_pool: Vec<u16> = (0..g as u16).collect();
     let mut memo: Memo = HashMap::default();
 
-    let (cost, guess) = fast_opt(
+    let results = fast_opt_top(
         root_state,
         &root_pool,
         &table,
@@ -571,9 +779,20 @@ pub unsafe extern "C" fn solve(
         &guess_pool,
         &guess_rank,
         all_candidates_in_pool,
+        top_k,
         &mut memo,
     );
 
-    LAST_COST_BITS.store(cost.to_bits(), Ordering::Relaxed);
-    pack_result(STATUS_OK, widened, Some(guess))
+    let count = results.len().min(top_k);
+    for (index, (_, guess_id)) in results.iter().take(count).enumerate() {
+        unsafe {
+            out_ptr.add(index).write(*guess_id);
+        }
+    }
+
+    if let Some((cost, _)) = results.first() {
+        LAST_COST_BITS.store(cost.to_bits(), Ordering::Relaxed);
+    }
+
+    pack_result(STATUS_OK, widened, count)
 }

@@ -1,11 +1,12 @@
 /* Worker for the fully static Wordle solver.
  *
- * The WASM kernel computes the optimal next guess from the current candidate
+ * The WASM kernel computes up to five next guesses from the current candidate
  * set.  It has no host imports; the worker stages data and history in linear
  * memory and calls the exported `solve` function.
  */
 
 const PATTERN_RADIX = [1, 3, 9, 27, 81];
+const TOP_GUESSES = 5;
 
 let kernelPromise = null;
 
@@ -77,7 +78,12 @@ async function initialise() {
   }
   new Uint8Array(exports.memory.buffer, answersPointer, answers.length).set(answers);
 
-  return { exports, words, wordCount, wordsPointer, answersPointer };
+  const outputPointer = exports.alloc_bytes(TOP_GUESSES * 4);
+  if (outputPointer === 0) {
+    throw fail("could not allocate the guess output buffer");
+  }
+
+  return { exports, words, wordCount, wordsPointer, answersPointer, outputPointer };
 }
 
 function getKernel() {
@@ -151,16 +157,22 @@ function solve(message) {
       kernel.answersPointer,
       historyPointer,
       history.length,
+      kernel.outputPointer,
+      TOP_GUESSES,
     );
     const status = packed & 0x0f;
     const widened = (packed & 0x10) !== 0;
-    const guessId = ((packed >>> 8) & 0xffff) - 1;
+    const count = (packed >>> 8) & 0xff;
 
-    if (status === 0 && guessId >= 0) {
+    if (status === 0 && count > 0) {
+      const ids = new Uint32Array(
+        kernel.exports.memory.buffer,
+        kernel.outputPointer,
+        count,
+      );
       return {
         ok: true,
-        guess: decodeWord(kernel.words, guessId),
-        guessId,
+        guesses: Array.from(ids, (id) => decodeWord(kernel.words, id)),
         widened,
         cost: kernel.exports.last_cost(),
       };
