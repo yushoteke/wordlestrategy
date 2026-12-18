@@ -4,7 +4,7 @@
 #   julia -t auto benchmark_fast.jl
 #   julia -t auto benchmark_fast.jl --full
 #
-# Candidate answers are SCOWL size 40; allowed guesses are SCOWL size 80.
+# Candidate answers are SCOWL size 40; allowed guesses are SCOWL size 70.
 # The medium cases are candidate sets after the fixed first guess "reams".
 # The --full case is the full 3,706-word candidate set.
 #

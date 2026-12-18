@@ -8,10 +8,10 @@ function load_words(path::AbstractString = joinpath(@__DIR__, "words.txt"))
     return words
 end
 
-# SCOWL tiers: 80 = allowed guesses, 40 = candidate answers, 70 = intermediate.
-const allowed_words = load_words(joinpath(@__DIR__, "scowl_80.txt"));
+# SCOWL tiers: 70 = allowed guesses, 40 = candidate answers, 80 = larger test tier.
+const allowed_words = load_words(joinpath(@__DIR__, "scowl_70.txt"));
 const possible_words = load_words(joinpath(@__DIR__, "scowl_40.txt"));
-const middle_words = load_words(joinpath(@__DIR__, "scowl_70.txt"));
+const large_words = load_words(joinpath(@__DIR__, "scowl_80.txt"));
 
 @enum state::UInt8 begin
     inplace = 1

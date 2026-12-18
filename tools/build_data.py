@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Build the compact word table and answer mask for the static site.
 
-The site uses SCOWL size 40 as the candidate answers and SCOWL size 80 as the
-allowed guesses.  SCOWL size 70 is kept in the repository for experiments but
+The site uses SCOWL size 40 as the candidate answers and SCOWL size 70 as the
+allowed guesses.  SCOWL size 80 is kept in the repository for experiments but
 is not part of the deployed data.
 
 Format (no headers):
 
-    words.bin    all SCOWL size-80 words, five lowercase ASCII bytes each
+    words.bin    all SCOWL size-70 words, five lowercase ASCII bytes each
     answers.bin  one bitset, ceil(N / 8) bytes; bit i marks a size-40 word
 
 Bit i lives in byte i // 8 at bit position i % 8.
@@ -23,9 +23,9 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUT = ROOT / "site" / "data"
 
 CANDIDATE_WORDS = "scowl_40.txt"
-MIDDLE_WORDS = "scowl_70.txt"
-GUESS_WORDS = "scowl_80.txt"
-SOURCE_FILES = (CANDIDATE_WORDS, MIDDLE_WORDS, GUESS_WORDS)
+GUESS_WORDS = "scowl_70.txt"
+EXTRA_WORDS = "scowl_80.txt"
+SOURCE_FILES = (CANDIDATE_WORDS, GUESS_WORDS, EXTRA_WORDS)
 
 
 def read_words(path: Path) -> list[str]:
@@ -70,7 +70,7 @@ def main() -> None:
     if not tiers[40].issubset(tiers[70]) or not tiers[70].issubset(tiers[80]):
         raise ValueError("SCOWL tiers are not nested: expected 40 <= 70 <= 80")
 
-    all_words = sorted(tiers[80])
+    all_words = sorted(tiers[70])
     word_ids = {word: i for i, word in enumerate(all_words)}
     if len(all_words) >= 1 << 16:
         raise ValueError("more than 65,535 words; uint16 IDs are not sufficient")

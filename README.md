@@ -10,6 +10,6 @@ The three files are five-letter lowercase ASCII words from the SCOWL word catego
 - `scowl_70.txt` — 6,475 words
 - `scowl_80.txt` — 11,142 words
 
-The online solver uses size 40 as the candidate answers and size 80 as the allowed guesses. Size 70 is included for experiments.
+The online solver uses size 40 as the candidate answers and size 70 as the allowed guesses. Size 80 is included for experiments.
 
 SCOWL's licence permits use, modification, and distribution with the accompanying copyright and permission notice; see [SCOWL-COPYRIGHT.txt](SCOWL-COPYRIGHT.txt) (a copy is also served with the site). The lists are included without any warranty.
