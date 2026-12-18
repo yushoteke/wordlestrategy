@@ -147,11 +147,7 @@ fn filter_candidates(
     out
 }
 
-fn build_pattern_table(
-    words: &[u8],
-    candidates: &[u32],
-    guess_pool: &[u32],
-) -> Vec<u8> {
+fn build_pattern_table(words: &[u8], candidates: &[u32], guess_pool: &[u32]) -> Vec<u8> {
     let a = candidates.len();
     let g = guess_pool.len();
     let mut table = vec![0u8; a * g];
@@ -167,11 +163,7 @@ fn build_pattern_table(
 }
 
 #[inline]
-fn endgame_two(
-    state: &[u16],
-    candidate_globals: &[u32],
-    guess_rank: &[u16],
-) -> (f64, u32) {
+fn endgame_two(state: &[u16], candidate_globals: &[u32], guess_rank: &[u16]) -> (f64, u32) {
     let mut best = state[0];
     for &row in state {
         if guess_rank[candidate_globals[row as usize] as usize]
@@ -373,10 +365,8 @@ fn fast_opt(
 
         let all_green = buckets[0].len();
         let non_green_count = n - all_green;
-        let non_green_buckets =
-            used.len() - if all_green > 0 { 1 } else { 0 };
-        let mut remaining_lb =
-            (2.0 * non_green_count as f64 - non_green_buckets as f64) / nf;
+        let non_green_buckets = used.len() - if all_green > 0 { 1 } else { 0 };
+        let mut remaining_lb = (2.0 * non_green_count as f64 - non_green_buckets as f64) / nf;
         let mut partial = 1.0;
         let mut aborted = false;
 
@@ -427,9 +417,7 @@ fn fast_opt(
             buckets[code as usize].clear();
         }
 
-        if !aborted
-            && (partial < best_cost || (partial == best_cost && column < best_orig))
-        {
+        if !aborted && (partial < best_cost || (partial == best_cost && column < best_orig)) {
             best_cost = partial;
             best_guess = Some(guess_globals[column as usize]);
             best_orig = column;
@@ -596,8 +584,7 @@ fn fast_opt_top(
         let all_green = buckets[0].len();
         let non_green_count = n - all_green;
         let non_green_buckets = used.len() - if all_green > 0 { 1 } else { 0 };
-        let mut remaining_lb =
-            (2.0 * non_green_count as f64 - non_green_buckets as f64) / nf;
+        let mut remaining_lb = (2.0 * non_green_count as f64 - non_green_buckets as f64) / nf;
         let mut partial = 1.0;
         let mut aborted = false;
 
@@ -667,7 +654,9 @@ fn fast_opt_top(
         return vec![(1.0, candidate_globals[state[0] as usize])];
     }
 
-    top.into_iter().map(|(cost, guess, _)| (cost, guess)).collect()
+    top.into_iter()
+        .map(|(cost, guess, _)| (cost, guess))
+        .collect()
 }
 
 fn pack_result(status: i32, widened: bool, count: usize) -> i32 {
@@ -759,7 +748,9 @@ pub unsafe extern "C" fn solve(
 
     for entry in history.chunks_exact(6) {
         if entry[5] >= PATTERN_COUNT as u8
-            || entry[..5].iter().any(|&byte| !(b'a'..=b'z').contains(&byte))
+            || entry[..5]
+                .iter()
+                .any(|&byte| !(b'a'..=b'z').contains(&byte))
         {
             return pack_result(STATUS_INVALID, false, 0);
         }
@@ -797,6 +788,11 @@ pub unsafe extern "C" fn solve(
     let root_pool: Vec<u16> = (0..g as u16).collect();
     let mut memo: Memo = HashMap::default();
 
+    let mut candidate_mask = vec![0u8; mask_bytes];
+    for &candidate in &candidates {
+        candidate_mask[(candidate / 8) as usize] |= 1u8 << (candidate % 8);
+    }
+
     let mut results = fast_opt_top(
         root_state.clone(),
         &root_pool,
@@ -812,14 +808,22 @@ pub unsafe extern "C" fn solve(
         &mut memo,
     );
 
-    // When the candidate set is still SCOWL 40, ensure the displayed list
-    // contains at least one SCOWL-40 word.  Widened states (candidates outside
-    // SCOWL 40) are left alone.
-    let target_set_is_40 = candidates
+    // Keep candidate answers and probes whose expected cost is strictly
+    // better than the best candidate answer.  Do not pad with worse probes.
+    if results
         .iter()
-        .all(|&guess_id| mask_bit(answers, guess_id));
-    if target_set_is_40 && !results.iter().any(|(_, guess_id)| mask_bit(answers, *guess_id)) {
-        let allowed = fast_opt_top(
+        .any(|(_, guess_id)| mask_bit(&candidate_mask, *guess_id))
+    {
+        let best_candidate_cost = results
+            .iter()
+            .filter(|(_, guess_id)| mask_bit(&candidate_mask, *guess_id))
+            .map(|(cost, _)| *cost)
+            .fold(f64::INFINITY, f64::min);
+        results.retain(|(cost, guess_id)| {
+            mask_bit(&candidate_mask, *guess_id) || *cost < best_candidate_cost - EPS
+        });
+    } else {
+        let candidate_results = fast_opt_top(
             root_state,
             &root_pool,
             &table,
@@ -828,33 +832,51 @@ pub unsafe extern "C" fn solve(
             &guess_pool,
             &guess_rank,
             all_candidates_in_pool,
-            1,
-            Some(answers),
+            top_k,
+            Some(&candidate_mask),
             true,
             &mut memo,
         );
-        let fallback = allowed.first().copied().or_else(|| {
-            guess_pool
-                .iter()
+        let best_candidate = candidate_results.first().copied().or_else(|| {
+            candidates
+                .first()
                 .copied()
-                .find(|&guess_id| mask_bit(answers, guess_id))
                 .map(|guess_id| (f64::INFINITY, guess_id))
         });
+        let best_candidate_cost = best_candidate
+            .map(|(cost, _)| cost)
+            .unwrap_or(f64::INFINITY);
 
-        if let Some((cost, guess_id)) = fallback {
-            if results.len() < top_k {
-                results.push((cost, guess_id));
-            } else if top_k > 0 {
-                results[top_k - 1] = (cost, guess_id);
+        let mut merged: Vec<(f64, u32)> = results
+            .into_iter()
+            .filter(|(cost, guess_id)| {
+                !mask_bit(&candidate_mask, *guess_id) && *cost < best_candidate_cost - EPS
+            })
+            .collect();
+        merged.extend(candidate_results);
+        merged.sort_unstable_by(|left, right| {
+            left.0
+                .partial_cmp(&right.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(left.1.cmp(&right.1))
+        });
+        merged.truncate(top_k);
+
+        if !merged
+            .iter()
+            .any(|(_, guess_id)| mask_bit(&candidate_mask, *guess_id))
+        {
+            if let Some(best) = best_candidate {
+                if top_k > 0 {
+                    if merged.len() < top_k {
+                        merged.push(best);
+                    } else {
+                        merged[top_k - 1] = best;
+                    }
+                }
             }
-            results.sort_unstable_by(|left, right| {
-                left.0
-                    .partial_cmp(&right.0)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(left.1.cmp(&right.1))
-            });
-            results.truncate(top_k);
         }
+        results = merged;
     }
 
     let count = results.len().min(top_k);

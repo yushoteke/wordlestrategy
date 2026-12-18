@@ -1,6 +1,6 @@
 const COLOR_CYCLE = ["grey", "green", "yellow"];
 const ENUM_VALUE = { grey: 3, green: 1, yellow: 2 };
-const INITIAL_GUESSES = ["tares", "tales", "rates", "lanes", "lares"];
+const INITIAL_GUESSES = ["tares", "tales", "rates", "lanes"];
 
 let rows = [];
 let focusedIdx = -1;
