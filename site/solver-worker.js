@@ -26,26 +26,29 @@ function decodeWord(words, id) {
 }
 
 async function initialise() {
-  const [wordsResponse, answersResponse, wasmResponse] = await Promise.all([
+  const [wordsResponse, tier40Response, tier70Response, wasmResponse] = await Promise.all([
     fetch("./data/words.bin"),
-    fetch("./data/answers.bin"),
+    fetch("./data/tier40.bin"),
+    fetch("./data/tier70.bin"),
     fetch("./solver.wasm"),
   ]);
 
-  for (const response of [wordsResponse, answersResponse, wasmResponse]) {
+  for (const response of [wordsResponse, tier40Response, tier70Response, wasmResponse]) {
     if (!response.ok) {
       throw fail(`Could not load ${response.url} (${response.status})`);
     }
   }
 
-  const [wordsBuffer, answersBuffer, wasmBuffer] = await Promise.all([
+  const [wordsBuffer, tier40Buffer, tier70Buffer, wasmBuffer] = await Promise.all([
     wordsResponse.arrayBuffer(),
-    answersResponse.arrayBuffer(),
+    tier40Response.arrayBuffer(),
+    tier70Response.arrayBuffer(),
     wasmResponse.arrayBuffer(),
   ]);
 
   const words = new Uint8Array(wordsBuffer);
-  const answers = new Uint8Array(answersBuffer);
+  const tier40 = new Uint8Array(tier40Buffer);
+  const tier70 = new Uint8Array(tier70Buffer);
   if (words.length % 5 !== 0) {
     throw fail("words.bin has an invalid length");
   }
@@ -54,8 +57,8 @@ async function initialise() {
   if (wordCount === 0 || wordCount > 65535) {
     throw fail("words.bin has an unsupported word count");
   }
-  if (answers.length !== maskBytes) {
-    throw fail("answers.bin does not match words.bin");
+  if (tier40.length !== maskBytes || tier70.length !== maskBytes) {
+    throw fail("tier masks do not match words.bin");
   }
 
   const { instance } = await WebAssembly.instantiate(wasmBuffer, {});
@@ -72,18 +75,32 @@ async function initialise() {
   }
   new Uint8Array(exports.memory.buffer, wordsPointer, words.length).set(words);
 
-  const answersPointer = exports.alloc_bytes(answers.length);
-  if (answersPointer === 0) {
-    throw fail("could not allocate the answer mask");
+  const tier40Pointer = exports.alloc_bytes(tier40.length);
+  if (tier40Pointer === 0) {
+    throw fail("could not allocate the SCOWL 40 mask");
   }
-  new Uint8Array(exports.memory.buffer, answersPointer, answers.length).set(answers);
+  new Uint8Array(exports.memory.buffer, tier40Pointer, tier40.length).set(tier40);
+
+  const tier70Pointer = exports.alloc_bytes(tier70.length);
+  if (tier70Pointer === 0) {
+    throw fail("could not allocate the SCOWL 70 mask");
+  }
+  new Uint8Array(exports.memory.buffer, tier70Pointer, tier70.length).set(tier70);
 
   const outputPointer = exports.alloc_bytes(TOP_GUESSES * 4);
   if (outputPointer === 0) {
     throw fail("could not allocate the guess output buffer");
   }
 
-  return { exports, words, wordCount, wordsPointer, answersPointer, outputPointer };
+  return {
+    exports,
+    words,
+    wordCount,
+    wordsPointer,
+    tier40Pointer,
+    tier70Pointer,
+    outputPointer,
+  };
 }
 
 function getKernel() {
@@ -154,14 +171,16 @@ function solve(message) {
     const packed = kernel.exports.solve(
       kernel.wordsPointer,
       kernel.wordCount,
-      kernel.answersPointer,
+      kernel.tier40Pointer,
+      kernel.tier70Pointer,
       historyPointer,
       history.length,
       kernel.outputPointer,
       TOP_GUESSES,
     );
     const status = packed & 0x0f;
-    const widened = (packed & 0x10) !== 0;
+    const stage = (packed >>> 4) & 0x03;
+    const tier = [40, 70, 80][stage] || 40;
     const count = (packed >>> 8) & 0xff;
 
     if (status === 0 && count > 0) {
@@ -173,7 +192,7 @@ function solve(message) {
       return {
         ok: true,
         guesses: Array.from(ids, (id) => decodeWord(kernel.words, id)),
-        widened,
+        tier,
         cost: kernel.exports.last_cost(),
       };
     }

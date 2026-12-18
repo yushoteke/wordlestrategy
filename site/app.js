@@ -106,6 +106,7 @@ function onWorkerMessage(event) {
   nextBtn.disabled = false;
 
   if (!message.ok) {
+    renderChoices([]);
     setStatus(describeError(message), "error");
     return;
   }
@@ -117,9 +118,14 @@ function onWorkerMessage(event) {
   rows.push(makeRow());
   focusedIdx = -1;
 
-  if (message.widened) {
+  if (message.tier === 80) {
     setStatus(
-      "No common-list candidates matched these clues; using the full word list.",
+      "No SCOWL 40 or 70 candidates matched these clues; using SCOWL 80.",
+      "info",
+    );
+  } else if (message.tier === 70) {
+    setStatus(
+      "No SCOWL 40 candidates matched these clues; using SCOWL 70.",
       "info",
     );
   } else {

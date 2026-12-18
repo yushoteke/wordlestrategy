@@ -7,7 +7,7 @@
 //! `solve` returns a packed i32:
 //!
 //!   bits 0..3   status (0 = ok, 1 = no matching words, 2 = invalid input)
-//!   bit  4      widened (the candidate set was empty)
+//!   bits 4..5   target stage (0 = SCOWL 40, 1 = SCOWL 70, 2 = SCOWL 80)
 //!   bits 8..15  number of guess ids written to the output buffer
 
 #![allow(clippy::needless_range_loop)]
@@ -659,11 +659,9 @@ fn fast_opt_top(
         .collect()
 }
 
-fn pack_result(status: i32, widened: bool, count: usize) -> i32 {
+fn pack_result(status: i32, stage: u8, count: usize) -> i32 {
     let mut packed = status & 0x0f;
-    if widened {
-        packed |= 0x10;
-    }
+    packed |= ((stage & 0x03) as i32) << 4;
     packed |= ((count & 0xff) as i32) << 8;
     packed
 }
@@ -700,12 +698,17 @@ pub extern "C" fn last_cost() -> f64 {
 /// Solve one Wordle state and write up to five guesses to `out_ptr`.
 ///
 /// * `words_ptr`: `word_count * 5` bytes, sorted lowercase words (SCOWL 80).
-/// * `answers_ptr`: one bitset of `ceil(word_count / 8)` bytes marking the
-///   candidate answers (SCOWL 40). All words are allowed as guesses.
+/// * `tier40_ptr` / `tier70_ptr`: bitsets of `ceil(word_count / 8)` bytes
+///   marking the SCOWL size-40 and size-70 words.  The size-80 tier is the
+///   entire word table.
 /// * `history_ptr` / `history_len`: 6-byte entries: five ASCII letters and
 ///   the base-3 pattern code (green = 0, yellow = 1, grey = 2).
 /// * `out_ptr` / `out_capacity`: destination for global word ids, up to
 ///   `TOP_GUESSES`.
+///
+/// Candidates start in SCOWL 40, widen to SCOWL 70, then widen to SCOWL 80.
+/// Allowed guesses are SCOWL 70 for the first two stages and SCOWL 80 for the
+/// final stage.
 ///
 /// Returns a packed status/count value as documented at the top of this file.
 ///
@@ -716,29 +719,32 @@ pub extern "C" fn last_cost() -> f64 {
 pub unsafe extern "C" fn solve(
     words_ptr: *const u8,
     word_count: u32,
-    answers_ptr: *const u8,
+    tier40_ptr: *const u8,
+    tier70_ptr: *const u8,
     history_ptr: *const u8,
     history_len: u32,
     out_ptr: *mut u32,
     out_capacity: u32,
 ) -> i32 {
     if words_ptr.is_null()
-        || answers_ptr.is_null()
+        || tier40_ptr.is_null()
+        || tier70_ptr.is_null()
         || out_ptr.is_null()
         || out_capacity == 0
         || word_count == 0
         || word_count > 65535
     {
-        return pack_result(STATUS_INVALID, false, 0);
+        return pack_result(STATUS_INVALID, 0, 0);
     }
     if history_len % 6 != 0 || (history_len > 0 && history_ptr.is_null()) {
-        return pack_result(STATUS_INVALID, false, 0);
+        return pack_result(STATUS_INVALID, 0, 0);
     }
 
     let n = word_count as usize;
     let mask_bytes = (n + 7) / 8;
     let words = unsafe { std::slice::from_raw_parts(words_ptr, n * 5) };
-    let answers = unsafe { std::slice::from_raw_parts(answers_ptr, mask_bytes) };
+    let tier40 = unsafe { std::slice::from_raw_parts(tier40_ptr, mask_bytes) };
+    let tier70 = unsafe { std::slice::from_raw_parts(tier70_ptr, mask_bytes) };
     let history = if history_len == 0 {
         &[][..]
     } else {
@@ -752,26 +758,37 @@ pub unsafe extern "C" fn solve(
                 .iter()
                 .any(|&byte| !(b'a'..=b'z').contains(&byte))
         {
-            return pack_result(STATUS_INVALID, false, 0);
+            return pack_result(STATUS_INVALID, 0, 0);
         }
     }
 
-    let mut candidates = filter_candidates(words, history, n, Some(answers));
-    let mut widened = false;
+    let mut stage = 0u8;
+    let mut candidates = filter_candidates(words, history, n, Some(tier40));
     if candidates.is_empty() {
-        widened = true;
-        candidates = filter_candidates(words, history, n, None);
+        stage = 1;
+        candidates = filter_candidates(words, history, n, Some(tier70));
         if candidates.is_empty() {
-            LAST_COST_BITS.store(f64::NAN.to_bits(), Ordering::Relaxed);
-            return pack_result(STATUS_NO_MATCH, widened, 0);
+            stage = 2;
+            candidates = filter_candidates(words, history, n, None);
+            if candidates.is_empty() {
+                LAST_COST_BITS.store(f64::NAN.to_bits(), Ordering::Relaxed);
+                return pack_result(STATUS_NO_MATCH, stage, 0);
+            }
         }
     }
-    let guess_pool: Vec<u32> = (0..n as u32).collect();
+
+    let guess_pool: Vec<u32> = if stage == 2 {
+        (0..n as u32).collect()
+    } else {
+        (0..n as u32)
+            .filter(|&guess_id| mask_bit(tier70, guess_id))
+            .collect()
+    };
 
     let a = candidates.len();
     let g = guess_pool.len();
     if a == 0 || g == 0 || a > 65535 || g > 65535 {
-        return pack_result(STATUS_INVALID, widened, 0);
+        return pack_result(STATUS_INVALID, stage, 0);
     }
 
     let table = build_pattern_table(words, &candidates, &guess_pool);
@@ -890,5 +907,5 @@ pub unsafe extern "C" fn solve(
         LAST_COST_BITS.store(cost.to_bits(), Ordering::Relaxed);
     }
 
-    pack_result(STATUS_OK, widened, count)
+    pack_result(STATUS_OK, stage, count)
 }
