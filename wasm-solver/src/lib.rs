@@ -458,6 +458,8 @@ fn fast_opt_top(
     guess_rank: &[u16],
     all_candidates_in_pool: bool,
     top_k: usize,
+    root_mask: Option<&[u8]>,
+    no_al_prune: bool,
     memo: &mut Memo,
 ) -> Vec<(f64, u32)> {
     let n = state.len();
@@ -465,7 +467,20 @@ fn fast_opt_top(
         return Vec::new();
     }
     if n == 1 {
-        return vec![(1.0, candidate_globals[state[0] as usize])];
+        let candidate = candidate_globals[state[0] as usize];
+        if let Some(mask) = root_mask {
+            if mask_bit(mask, candidate) {
+                return vec![(1.0, candidate)];
+            }
+            for &column in pool {
+                let guess_id = guess_globals[column as usize];
+                if mask_bit(mask, guess_id) {
+                    return vec![(2.0, guess_id)];
+                }
+            }
+            return Vec::new();
+        }
+        return vec![(1.0, candidate)];
     }
 
     let nf = n as f64;
@@ -521,6 +536,9 @@ fn fast_opt_top(
         .iter()
         .copied()
         .filter(|&j| {
+            if no_al_prune {
+                return true;
+            }
             let al = f64::from(sumsqs[j]) / nf;
             !(min_al < al * RATIO)
         })
@@ -548,6 +566,13 @@ fn fast_opt_top(
     let mut top: Vec<(f64, u32, u16)> = Vec::new();
 
     for &j in &kept {
+        let column = pool[j];
+        if let Some(mask) = root_mask {
+            if !mask_bit(mask, guess_globals[column as usize]) {
+                continue;
+            }
+        }
+
         let threshold = if top.len() < top_k {
             f64::INFINITY
         } else {
@@ -557,7 +582,6 @@ fn fast_opt_top(
             continue;
         }
 
-        let column = pool[j];
         let base = column as usize * a;
         used.clear();
 
@@ -637,6 +661,9 @@ fn fast_opt_top(
     }
 
     if top.is_empty() {
+        if root_mask.is_some() {
+            return Vec::new();
+        }
         return vec![(1.0, candidate_globals[state[0] as usize])];
     }
 
@@ -770,8 +797,8 @@ pub unsafe extern "C" fn solve(
     let root_pool: Vec<u16> = (0..g as u16).collect();
     let mut memo: Memo = HashMap::default();
 
-    let results = fast_opt_top(
-        root_state,
+    let mut results = fast_opt_top(
+        root_state.clone(),
         &root_pool,
         &table,
         a,
@@ -780,8 +807,55 @@ pub unsafe extern "C" fn solve(
         &guess_rank,
         all_candidates_in_pool,
         top_k,
+        None,
+        false,
         &mut memo,
     );
+
+    // When the candidate set is still SCOWL 40, ensure the displayed list
+    // contains at least one SCOWL-40 word.  Widened states (candidates outside
+    // SCOWL 40) are left alone.
+    let target_set_is_40 = candidates
+        .iter()
+        .all(|&guess_id| mask_bit(answers, guess_id));
+    if target_set_is_40 && !results.iter().any(|(_, guess_id)| mask_bit(answers, *guess_id)) {
+        let allowed = fast_opt_top(
+            root_state,
+            &root_pool,
+            &table,
+            a,
+            &candidates,
+            &guess_pool,
+            &guess_rank,
+            all_candidates_in_pool,
+            1,
+            Some(answers),
+            true,
+            &mut memo,
+        );
+        let fallback = allowed.first().copied().or_else(|| {
+            guess_pool
+                .iter()
+                .copied()
+                .find(|&guess_id| mask_bit(answers, guess_id))
+                .map(|guess_id| (f64::INFINITY, guess_id))
+        });
+
+        if let Some((cost, guess_id)) = fallback {
+            if results.len() < top_k {
+                results.push((cost, guess_id));
+            } else if top_k > 0 {
+                results[top_k - 1] = (cost, guess_id);
+            }
+            results.sort_unstable_by(|left, right| {
+                left.0
+                    .partial_cmp(&right.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(left.1.cmp(&right.1))
+            });
+            results.truncate(top_k);
+        }
+    }
 
     let count = results.len().min(top_k);
     for (index, (_, guess_id)) in results.iter().take(count).enumerate() {
