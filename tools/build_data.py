@@ -8,14 +8,17 @@ stage.
 
 Format (no headers):
 
-    words.bin    all SCOWL size-80 words, five lowercase ASCII bytes each
-    tier40.bin   one bitset, ceil(N / 8) bytes; bit i marks a size-40 word
-    tier70.bin   one bitset, ceil(N / 8) bytes; bit i marks a size-70 word
-    level.bin    one byte per word: its SCOWL source level
+    words.bin        all SCOWL size-80 words, five lowercase ASCII bytes each
+    tier40.bin       one bitset, ceil(N / 8) bytes; bit i marks a size-40 word
+    tier70.bin       one bitset, ceil(N / 8) bytes; bit i marks a size-70 word
+    level.bin        one byte per word: its SCOWL source level
+    familiarity.bin  two bytes per word, little-endian u16 familiarity rank
 
 The source levels come from scowl_80_levels.txt, one integer per line in the
-same order as scowl_80.txt.  Lower levels are more common and are used only to
-break expected-cost ties.
+same order as scowl_80.txt.  The familiarity ranks come from
+scowl_80_familiarity.txt in the same order; lower ranks are more familiar and
+65535 marks a word absent from the frequency data.  Both are used only to break
+expected-cost ties, after which word id decides.
 
 Bit i lives in byte i // 8 at bit position i % 8.
 """
@@ -33,8 +36,10 @@ TIER40_WORDS = "scowl_40.txt"
 TIER70_WORDS = "scowl_70.txt"
 TIER80_WORDS = "scowl_80.txt"
 LEVELS_FILE = "scowl_80_levels.txt"
+FAMILIARITY_FILE = "scowl_80_familiarity.txt"
 SOURCE_FILES = (TIER40_WORDS, TIER70_WORDS, TIER80_WORDS)
 VALID_LEVELS = (10, 20, 35, 40, 50, 55, 60, 70, 80)
+MAX_FAMILIARITY_RANK = 0xFFFF
 
 
 def read_words(path: Path) -> list[str]:
@@ -86,6 +91,27 @@ def read_levels(path: Path, expected_count: int) -> list[int]:
     return levels
 
 
+def read_familiarity(path: Path, expected_count: int) -> list[int]:
+    ranks: list[int] = []
+    for line_number, raw in enumerate(path.read_text().splitlines(), 1):
+        text = raw.strip()
+        if not text:
+            raise ValueError(f"{path}:{line_number}: missing familiarity rank")
+        try:
+            rank = int(text)
+        except ValueError as error:
+            raise ValueError(f"{path}:{line_number}: invalid familiarity rank {text!r}") from error
+        if not 0 <= rank <= MAX_FAMILIARITY_RANK:
+            raise ValueError(f"{path}:{line_number}: familiarity rank {rank} is out of range")
+        ranks.append(rank)
+
+    if len(ranks) != expected_count:
+        raise ValueError(
+            f"{path}: expected {expected_count} ranks, found {len(ranks)}"
+        )
+    return ranks
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT)
@@ -109,6 +135,7 @@ def main() -> None:
     tier40 = build_mask(word_ids, tiers[40], mask_bytes)
     tier70 = build_mask(word_ids, tiers[70], mask_bytes)
     levels = read_levels(args.source_dir / LEVELS_FILE, len(all_words))
+    familiarity = read_familiarity(args.source_dir / FAMILIARITY_FILE, len(all_words))
 
     # The source level must be consistent with the three solver tiers.
     for word_id, word in enumerate(all_words):
@@ -131,11 +158,15 @@ def main() -> None:
     (out_dir / "tier40.bin").write_bytes(tier40)
     (out_dir / "tier70.bin").write_bytes(tier70)
     (out_dir / "level.bin").write_bytes(bytes(levels))
+    (out_dir / "familiarity.bin").write_bytes(
+        b"".join(rank.to_bytes(2, "little") for rank in familiarity)
+    )
 
     print(f"wrote {out_dir / 'words.bin'}: {len(all_words)} words, {len(words_blob)} bytes")
     print(f"wrote {out_dir / 'tier40.bin'}: {len(tiers[40])} words, {len(tier40)} bytes")
     print(f"wrote {out_dir / 'tier70.bin'}: {len(tiers[70])} words, {len(tier70)} bytes")
     print(f"wrote {out_dir / 'level.bin'}: {len(levels)} bytes")
+    print(f"wrote {out_dir / 'familiarity.bin'}: {len(familiarity) * 2} bytes")
     for tier in (40, 70, 80):
         print(f"  SCOWL size {tier}: {len(tiers[tier])} words")
 

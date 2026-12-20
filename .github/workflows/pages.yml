@@ -10,7 +10,10 @@ on:
       - "scowl_40.txt"
       - "scowl_70.txt"
       - "scowl_80.txt"
+      - "scowl_80_levels.txt"
+      - "scowl_80_familiarity.txt"
       - "SCOWL-COPYRIGHT.txt"
+      - "FREQUENCY-COPYRIGHT.txt"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -40,6 +43,9 @@ jobs:
 
       - name: Include SCOWL notice
         run: cp SCOWL-COPYRIGHT.txt site/SCOWL-COPYRIGHT.txt
+
+      - name: Include FrequencyWords notice
+        run: cp FREQUENCY-COPYRIGHT.txt site/FREQUENCY-COPYRIGHT.txt
 
       - uses: actions/configure-pages@v5
 

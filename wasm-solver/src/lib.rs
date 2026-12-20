@@ -9,6 +9,9 @@
 //!   bits 0..3   status (0 = ok, 1 = no matching words, 2 = invalid input)
 //!   bits 4..5   target stage (0 = SCOWL 40, 1 = SCOWL 70, 2 = SCOWL 80)
 //!   bits 8..15  number of guess ids written to the output buffer
+//!
+//! Equal expected-cost guesses are ordered by familiarity rank, then SCOWL
+//! source level, then word id.
 
 #![allow(clippy::needless_range_loop)]
 
@@ -440,18 +443,20 @@ fn compare_rank(
     left_id: u32,
     right_cost: f64,
     right_id: u32,
+    familiarity: &[u16],
     levels: &[u8],
 ) -> std::cmp::Ordering {
     left_cost
         .partial_cmp(&right_cost)
         .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| familiarity[left_id as usize].cmp(&familiarity[right_id as usize]))
         .then_with(|| levels[left_id as usize].cmp(&levels[right_id as usize]))
         .then(left_id.cmp(&right_id))
 }
 
 /// Like `fast_opt`, but returns up to `top_k` root guesses ordered by expected
-/// cost, then SCOWL source level, then word id.  Recursive subproblems still
-/// use the single-best solver.
+/// cost, then word familiarity rank, then SCOWL source level, then word id.
+/// Recursive subproblems still use the single-best solver.
 fn fast_opt_top(
     state: Vec<u16>,
     pool: &[u16],
@@ -462,6 +467,7 @@ fn fast_opt_top(
     guess_rank: &[u16],
     all_candidates_in_pool: bool,
     top_k: usize,
+    familiarity: &[u16],
     levels: &[u8],
     root_mask: Option<&[u8]>,
     no_al_prune: bool,
@@ -655,7 +661,7 @@ fn fast_opt_top(
         if !aborted && (top.len() < top_k || partial <= threshold + EPS) {
             top.push((partial, guess_globals[column as usize], column));
             top.sort_unstable_by(|left, right| {
-                compare_rank(left.0, left.1, right.0, right.1, levels)
+                compare_rank(left.0, left.1, right.0, right.1, familiarity, levels)
             });
             top.truncate(top_k);
         }
@@ -716,7 +722,11 @@ pub extern "C" fn last_cost() -> f64 {
 ///   marking the SCOWL size-40 and size-70 words.  The size-80 tier is the
 ///   entire word table.
 /// * `levels_ptr`: `word_count` bytes giving each word's smallest SCOWL source
-///   size.  Lower values are more common and break expected-cost ties.
+///   size.  Lower values are more common.  Used as the tie-break after
+///   familiarity.
+/// * `familiarity_ptr`: `word_count` little-endian u16 values giving each
+///   word's familiarity rank; lower values are more familiar and 65535 marks a
+///   word absent from the frequency data.  Used to break expected-cost ties.
 /// * `history_ptr` / `history_len`: 6-byte entries: five ASCII letters and
 ///   the base-3 pattern code (green = 0, yellow = 1, grey = 2).
 /// * `out_ptr` / `out_capacity`: destination for global word ids, up to
@@ -725,6 +735,9 @@ pub extern "C" fn last_cost() -> f64 {
 /// Candidates start in SCOWL 40, widen to SCOWL 70, then widen to SCOWL 80.
 /// Allowed guesses are SCOWL 70 for the first two stages and SCOWL 80 for the
 /// final stage.
+///
+/// Equal-cost guesses are ordered by familiarity rank, then SCOWL source level,
+/// then word id.
 ///
 /// Returns a packed status/count value as documented at the top of this file.
 ///
@@ -738,6 +751,7 @@ pub unsafe extern "C" fn solve(
     tier40_ptr: *const u8,
     tier70_ptr: *const u8,
     levels_ptr: *const u8,
+    familiarity_ptr: *const u16,
     history_ptr: *const u8,
     history_len: u32,
     out_ptr: *mut u32,
@@ -747,6 +761,7 @@ pub unsafe extern "C" fn solve(
         || tier40_ptr.is_null()
         || tier70_ptr.is_null()
         || levels_ptr.is_null()
+        || familiarity_ptr.is_null()
         || out_ptr.is_null()
         || out_capacity == 0
         || word_count == 0
@@ -764,6 +779,7 @@ pub unsafe extern "C" fn solve(
     let tier40 = unsafe { std::slice::from_raw_parts(tier40_ptr, mask_bytes) };
     let tier70 = unsafe { std::slice::from_raw_parts(tier70_ptr, mask_bytes) };
     let levels = unsafe { std::slice::from_raw_parts(levels_ptr, n) };
+    let familiarity = unsafe { std::slice::from_raw_parts(familiarity_ptr, n) };
     let history = if history_len == 0 {
         &[][..]
     } else {
@@ -839,6 +855,7 @@ pub unsafe extern "C" fn solve(
         &guess_rank,
         all_candidates_in_pool,
         top_k,
+        familiarity,
         levels,
         None,
         false,
@@ -870,6 +887,7 @@ pub unsafe extern "C" fn solve(
             &guess_rank,
             all_candidates_in_pool,
             top_k,
+            familiarity,
             levels,
             Some(&candidate_mask),
             true,
@@ -892,8 +910,9 @@ pub unsafe extern "C" fn solve(
             })
             .collect();
         merged.extend(candidate_results);
-        merged
-            .sort_unstable_by(|left, right| compare_rank(left.0, left.1, right.0, right.1, levels));
+        merged.sort_unstable_by(|left, right| {
+            compare_rank(left.0, left.1, right.0, right.1, familiarity, levels)
+        });
         merged.truncate(top_k);
 
         if !merged

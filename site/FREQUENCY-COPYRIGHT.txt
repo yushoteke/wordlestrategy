@@ -1,0 +1,42 @@
+The word-familiarity ranks in scowl_80_familiarity.txt and
+site/data/familiarity.bin are derived from the English 2018 frequency list of
+FrequencyWords:
+
+  https://github.com/hermitdave/FrequencyWords
+  content/2018/en/en_full.txt at commit
+  525f9b560de45753a5ea01069454e72e9aa541c6
+
+That list was generated from the OpenSubtitles2018 corpus. FrequencyWords
+content is Copyright (c) 2016 Hermit Dave and licensed under the Creative
+Commons Attribution-ShareAlike 4.0 International License (CC BY-SA 4.0):
+
+  https://creativecommons.org/licenses/by-sa/4.0/
+
+The derived rank data is likewise provided under CC BY-SA 4.0. Changes made:
+only words present in scowl_80.txt were matched; occurrence counts were
+converted to dense ranks over the distinct counts among those words; words
+absent from the source list receive the rank 65535.
+
+FrequencyWords' code, where applicable, is distributed under the MIT License:
+
+MIT License
+
+Copyright (c) 2016 Hermit Dave
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

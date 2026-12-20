@@ -54,6 +54,7 @@ adieu
 adits
 adman
 admen
+admin
 admit
 admix
 adobe
@@ -2822,6 +2823,7 @@ inset
 intel
 inter
 intis
+intro
 inure
 inurn
 iodic
@@ -3597,6 +3599,7 @@ morel
 mores
 morns
 moron
+morph
 morse
 mosey
 mossy

@@ -26,25 +26,27 @@ function decodeWord(words, id) {
 }
 
 async function initialise() {
-  const [wordsResponse, tier40Response, tier70Response, levelResponse, wasmResponse] = await Promise.all([
+  const [wordsResponse, tier40Response, tier70Response, levelResponse, familiarityResponse, wasmResponse] = await Promise.all([
     fetch("./data/words.bin"),
     fetch("./data/tier40.bin"),
     fetch("./data/tier70.bin"),
     fetch("./data/level.bin"),
+    fetch("./data/familiarity.bin"),
     fetch("./solver.wasm"),
   ]);
 
-  for (const response of [wordsResponse, tier40Response, tier70Response, levelResponse, wasmResponse]) {
+  for (const response of [wordsResponse, tier40Response, tier70Response, levelResponse, familiarityResponse, wasmResponse]) {
     if (!response.ok) {
       throw fail(`Could not load ${response.url} (${response.status})`);
     }
   }
 
-  const [wordsBuffer, tier40Buffer, tier70Buffer, levelBuffer, wasmBuffer] = await Promise.all([
+  const [wordsBuffer, tier40Buffer, tier70Buffer, levelBuffer, familiarityBuffer, wasmBuffer] = await Promise.all([
     wordsResponse.arrayBuffer(),
     tier40Response.arrayBuffer(),
     tier70Response.arrayBuffer(),
     levelResponse.arrayBuffer(),
+    familiarityResponse.arrayBuffer(),
     wasmResponse.arrayBuffer(),
   ]);
 
@@ -52,6 +54,7 @@ async function initialise() {
   const tier40 = new Uint8Array(tier40Buffer);
   const tier70 = new Uint8Array(tier70Buffer);
   const levels = new Uint8Array(levelBuffer);
+  const familiarity = new Uint8Array(familiarityBuffer);
   if (words.length % 5 !== 0) {
     throw fail("words.bin has an invalid length");
   }
@@ -65,6 +68,9 @@ async function initialise() {
   }
   if (levels.length !== wordCount) {
     throw fail("level.bin does not match words.bin");
+  }
+  if (familiarity.length !== wordCount * 2) {
+    throw fail("familiarity.bin does not match words.bin");
   }
 
   const { instance } = await WebAssembly.instantiate(wasmBuffer, {});
@@ -99,6 +105,12 @@ async function initialise() {
   }
   new Uint8Array(exports.memory.buffer, levelsPointer, levels.length).set(levels);
 
+  const familiarityPointer = exports.alloc_bytes(familiarity.length);
+  if (familiarityPointer === 0) {
+    throw fail("could not allocate the word familiarity ranks");
+  }
+  new Uint8Array(exports.memory.buffer, familiarityPointer, familiarity.length).set(familiarity);
+
   const outputPointer = exports.alloc_bytes(TOP_GUESSES * 4);
   if (outputPointer === 0) {
     throw fail("could not allocate the guess output buffer");
@@ -112,6 +124,7 @@ async function initialise() {
     tier40Pointer,
     tier70Pointer,
     levelsPointer,
+    familiarityPointer,
     outputPointer,
   };
 }
@@ -187,6 +200,7 @@ function solve(message) {
       kernel.tier40Pointer,
       kernel.tier70Pointer,
       kernel.levelsPointer,
+      kernel.familiarityPointer,
       historyPointer,
       history.length,
       kernel.outputPointer,
