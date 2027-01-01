@@ -9,12 +9,13 @@ OpenSubtitles.  FrequencyWords content is licensed CC BY-SA 4.0; see
     content/2018/en/en_full.txt at commit
     525f9b560de45753a5ea01069454e72e9aa541c6
 
-Each source line is ``<word> <count>``.  For each word in ``scowl_80.txt`` we
-assign a dense rank over the distinct positive counts among those words: the
-most frequent word gets rank 0, the next distinct count rank 1, and so on.
-Words absent from the frequency list get ``UNKNOWN_RANK`` (65535).  Lower ranks
-mean more familiar.  ``scowl_80_familiarity.txt`` has one rank per line in the
-same order as ``scowl_80.txt`` and is provided under CC BY-SA 4.0.
+Each source line is ``<word> <count>``.  For each word in a length's tier-80
+list we assign a dense rank over the distinct positive counts among the words
+of that length: the most frequent word gets rank 0, the next distinct count
+rank 1, and so on.  Words absent from the frequency list get ``UNKNOWN_RANK``
+(65535).  Lower ranks mean more familiar.  ``scowl_80_familiarity.txt`` and
+``scowl6_80_familiarity.txt`` each have one rank per line in the same order as
+their tier-80 word list, and are provided under CC BY-SA 4.0.
 
 Usage:
     python3 tools/build_familiarity.py --frequency-file /path/to/en_full.txt
@@ -26,9 +27,13 @@ import argparse
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-WORDS_FILE = "scowl_80.txt"
-FAMILIARITY_FILE = "scowl_80_familiarity.txt"
+LENGTHS = (5, 6)
 UNKNOWN_RANK = 65535
+
+
+def wordlist_stem(length: int) -> str:
+    suffix = "" if length == 5 else str(length)
+    return f"scowl{suffix}_80"
 
 
 def read_words(path: Path) -> list[str]:
@@ -37,6 +42,9 @@ def read_words(path: Path) -> list[str]:
         raise ValueError(f"{path} contains no words")
     if words != sorted(words):
         raise ValueError(f"{path} is not sorted")
+    length = len(words[0])
+    if length not in LENGTHS or any(len(word) != length for word in words):
+        raise ValueError(f"{path} must contain only five- or six-letter words")
     return words
 
 
@@ -68,29 +76,45 @@ def read_counts(path: Path, wanted: set[str]) -> dict[str, int]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--frequency-file", type=Path, required=True)
-    parser.add_argument("--words", type=Path, default=ROOT / WORDS_FILE)
-    parser.add_argument("--out", type=Path, default=ROOT / FAMILIARITY_FILE)
+    parser.add_argument("--length", choices=("5", "6", "both"), default="both")
+    parser.add_argument("--words", type=Path, help="explicit words file for one length")
+    parser.add_argument("--out", type=Path, help="explicit output file for one length")
     args = parser.parse_args()
 
-    words = read_words(args.words)
-    counts = read_counts(args.frequency_file, set(words))
+    lengths = LENGTHS if args.length == "both" else (int(args.length),)
+    if (args.words is not None or args.out is not None) and len(lengths) != 1:
+        parser.error("--words/--out require --length 5 or --length 6")
 
-    distinct_counts = sorted({count for count in counts.values() if count > 0}, reverse=True)
-    if len(distinct_counts) >= UNKNOWN_RANK:
-        raise ValueError(
-            f"{len(distinct_counts)} distinct counts exceed the u16 rank space below {UNKNOWN_RANK}"
+    jobs = []
+    for length in lengths:
+        words_path = args.words or ROOT / f"{wordlist_stem(length)}.txt"
+        out_path = args.out or ROOT / f"{wordlist_stem(length)}_familiarity.txt"
+        jobs.append((length, words_path, out_path, read_words(words_path)))
+
+    wanted = set().union(*(set(words) for _, _, _, words in jobs))
+    counts = read_counts(args.frequency_file, wanted)
+
+    for length, words_path, out_path, words in jobs:
+        word_set = set(words)
+        distinct_counts = sorted(
+            {count for word, count in counts.items() if word in word_set and count > 0},
+            reverse=True,
         )
-    rank_of_count = {count: rank for rank, count in enumerate(distinct_counts)}
+        if len(distinct_counts) >= UNKNOWN_RANK:
+            raise ValueError(
+                f"{len(distinct_counts)} distinct counts exceed the u16 rank space below {UNKNOWN_RANK}"
+            )
+        rank_of_count = {count: rank for rank, count in enumerate(distinct_counts)}
 
-    ranks = [
-        rank_of_count[counts[word]] if counts.get(word, 0) > 0 else UNKNOWN_RANK
-        for word in words
-    ]
+        ranks = [
+            rank_of_count[counts[word]] if counts.get(word, 0) > 0 else UNKNOWN_RANK
+            for word in words
+        ]
 
-    args.out.write_text("".join(f"{rank}\n" for rank in ranks))
-    known = sum(1 for rank in ranks if rank != UNKNOWN_RANK)
-    print(f"wrote {args.out}: {len(ranks)} ranks, {known} known, {len(ranks) - known} unknown")
-    print(f"distinct frequency ranks: {len(distinct_counts)}")
+        out_path.write_text("".join(f"{rank}\n" for rank in ranks))
+        known = sum(1 for rank in ranks if rank != UNKNOWN_RANK)
+        print(f"wrote {out_path} for {length}-letter words: {len(ranks)} ranks, {known} known, {len(ranks) - known} unknown")
+        print(f"distinct frequency ranks: {len(distinct_counts)}")
 
 
 if __name__ == "__main__":

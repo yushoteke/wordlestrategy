@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
-"""Build the compact word table, tier masks, and source levels for the site.
+"""Build the compact word tables, tier masks, and source levels for the site.
 
 The site uses SCOWL size 40 candidates first, widens to size 70, and finally
 widens to size 80.  Size 70 supplies the allowed guesses while candidates are
 still in 40 or 70; size 80 supplies both candidates and guesses at the last
 stage.
 
-Format (no headers):
+Both word lengths use the same files, written under ``site/data/5`` and
+``site/data/6``.  Format (no headers):
 
-    words.bin        all SCOWL size-80 words, five lowercase ASCII bytes each
+    words.bin        all SCOWL size-80 words, L lowercase ASCII bytes each
     tier40.bin       one bitset, ceil(N / 8) bytes; bit i marks a size-40 word
     tier70.bin       one bitset, ceil(N / 8) bytes; bit i marks a size-70 word
     level.bin        one byte per word: its SCOWL source level
     familiarity.bin  two bytes per word, little-endian u16 familiarity rank
 
-The source levels come from scowl_80_levels.txt, one integer per line in the
-same order as scowl_80.txt.  The familiarity ranks come from
-scowl_80_familiarity.txt in the same order; lower ranks are more familiar and
+The source levels come from scowl_80_levels.txt (five letters) or
+scowl6_80_levels.txt (six letters), one integer per line in the same order as
+the tier-80 word list.  The familiarity ranks come from the matching
+*_familiarity.txt file in the same order; lower ranks are more familiar and
 65535 marks a word absent from the frequency data.  Both are used only to break
 expected-cost ties, after which word id decides.
 
@@ -32,23 +34,23 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUT = ROOT / "site" / "data"
 
-TIER40_WORDS = "scowl_40.txt"
-TIER70_WORDS = "scowl_70.txt"
-TIER80_WORDS = "scowl_80.txt"
-LEVELS_FILE = "scowl_80_levels.txt"
-FAMILIARITY_FILE = "scowl_80_familiarity.txt"
-SOURCE_FILES = (TIER40_WORDS, TIER70_WORDS, TIER80_WORDS)
+LENGTHS = (5, 6)
 VALID_LEVELS = (10, 20, 35, 40, 50, 55, 60, 70, 80)
 MAX_FAMILIARITY_RANK = 0xFFFF
 
 
-def read_words(path: Path) -> list[str]:
+def wordlist_stem(length: int, tier: int = 80) -> str:
+    suffix = "" if length == 5 else str(length)
+    return f"scowl{suffix}_{tier}"
+
+
+def read_words(path: Path, length: int) -> list[str]:
     words: list[str] = []
     for line_number, raw in enumerate(path.read_text().splitlines(), 1):
         word = raw.strip()
         if not word:
             continue
-        if len(word) != 5 or not word.isascii() or not word.isalpha() or word != word.lower():
+        if len(word) != length or not word.isascii() or not word.isalpha() or word != word.lower():
             raise ValueError(f"{path}:{line_number}: invalid word {word!r}")
         words.append(word)
 
@@ -116,11 +118,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--source-dir", type=Path, default=ROOT)
+    parser.add_argument("--length", choices=("5", "6", "both"), default="both")
     args = parser.parse_args()
 
+    lengths = LENGTHS if args.length == "both" else (int(args.length),)
+    for length in lengths:
+        build_length(args.source_dir, args.out_dir / str(length), length)
+
+
+def build_length(source_dir: Path, out_dir: Path, length: int) -> None:
     tiers = {
-        tier: set(read_words(args.source_dir / filename))
-        for tier, filename in zip((40, 70, 80), SOURCE_FILES)
+        tier: set(read_words(source_dir / f"{wordlist_stem(length, tier)}.txt", length))
+        for tier in (40, 70, 80)
     }
 
     if not tiers[40].issubset(tiers[70]) or not tiers[70].issubset(tiers[80]):
@@ -134,8 +143,10 @@ def main() -> None:
     mask_bytes = (len(all_words) + 7) // 8
     tier40 = build_mask(word_ids, tiers[40], mask_bytes)
     tier70 = build_mask(word_ids, tiers[70], mask_bytes)
-    levels = read_levels(args.source_dir / LEVELS_FILE, len(all_words))
-    familiarity = read_familiarity(args.source_dir / FAMILIARITY_FILE, len(all_words))
+    levels = read_levels(source_dir / f"{wordlist_stem(length)}_levels.txt", len(all_words))
+    familiarity = read_familiarity(
+        source_dir / f"{wordlist_stem(length)}_familiarity.txt", len(all_words)
+    )
 
     # The source level must be consistent with the three solver tiers.
     for word_id, word in enumerate(all_words):
@@ -150,9 +161,8 @@ def main() -> None:
             raise ValueError(f"{word}: source level {level} is inconsistent with its tier")
 
     words_blob = "".join(all_words).encode("ascii")
-    assert len(words_blob) == len(all_words) * 5
+    assert len(words_blob) == len(all_words) * length
 
-    out_dir: Path = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "words.bin").write_bytes(words_blob)
     (out_dir / "tier40.bin").write_bytes(tier40)

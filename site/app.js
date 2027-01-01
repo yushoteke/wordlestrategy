@@ -1,25 +1,30 @@
 const COLOR_CYCLE = ["grey", "green", "yellow"];
 const ENUM_VALUE = { grey: 3, green: 1, yellow: 2 };
-const INITIAL_GUESSES = ["tares", "tales", "rates", "lanes"];
+const INITIAL_GUESSES = {
+  5: ["tares", "tales", "rates", "lanes"],
+  6: ["salter"],
+};
+const WORD_LENGTHS = [5, 6];
 
+let wordLength = 5;
 let rows = [];
 let focusedIdx = -1;
 let busy = false;
 let requestId = 0;
 let fatalShown = false;
+let worker = null;
 
 const rowsEl = document.getElementById("rows");
 const choicesEl = document.getElementById("choices");
 const statusEl = document.getElementById("status");
 const nextBtn = document.getElementById("nextBtn");
 const resetBtn = document.getElementById("resetBtn");
-
-const worker = new Worker("./solver-worker.js");
+const lengthSelect = document.getElementById("lengthSelect");
 
 function makeRow() {
   return {
-    letters: ["", "", "", "", ""],
-    colors: ["grey", "grey", "grey", "grey", "grey"],
+    letters: Array(wordLength).fill(""),
+    colors: Array(wordLength).fill("grey"),
     frozen: false,
   };
 }
@@ -76,7 +81,7 @@ window.addEventListener("keydown", (event) => {
   } else if (event.key.length === 1 && /[a-zA-Z]/.test(event.key)) {
     event.preventDefault();
     row.letters[focusedIdx] = event.key.toLowerCase();
-    if (focusedIdx < 4) focusedIdx += 1;
+    if (focusedIdx < wordLength - 1) focusedIdx += 1;
     render();
   }
 });
@@ -143,15 +148,21 @@ function onWorkerError(event) {
   setStatus("The local solver crashed: " + (event.message || "unknown error"), "error");
 }
 
-worker.addEventListener("message", onWorkerMessage);
-worker.addEventListener("error", onWorkerError);
+function startWorker(length) {
+  if (worker !== null) worker.terminate();
+  fatalShown = false;
+  worker = new Worker("./solver-worker.js");
+  worker.addEventListener("message", onWorkerMessage);
+  worker.addEventListener("error", onWorkerError);
+  worker.postMessage({ type: "load", length });
+}
 
 function onNext() {
   if (busy) return;
   const active = rows[rows.length - 1];
   if (!active) return;
   if (active.letters.some((letter) => letter === "")) {
-    setStatus("Fill all 5 letters first.", "error");
+    setStatus("Fill all " + wordLength + " letters first.", "error");
     return;
   }
 
@@ -168,6 +179,7 @@ function onNext() {
   worker.postMessage({
     type: "solve",
     id: myRequestId,
+    length: wordLength,
     history,
   });
 }
@@ -178,7 +190,7 @@ function onReset() {
   nextBtn.disabled = false;
   rows = [makeRow()];
   focusedIdx = -1;
-  renderChoices(INITIAL_GUESSES);
+  renderChoices(INITIAL_GUESSES[wordLength]);
   setStatus("");
   render();
 }
@@ -207,4 +219,15 @@ function onChoiceClick(word) {
 nextBtn.addEventListener("click", onNext);
 resetBtn.addEventListener("click", onReset);
 
+function onLengthChange(length) {
+  if (!WORD_LENGTHS.includes(length) || length === wordLength) return;
+  wordLength = length;
+  onReset();
+  startWorker(length);
+}
+
+lengthSelect.addEventListener("change", () => onLengthChange(Number(lengthSelect.value)));
+
+startWorker(wordLength);
+lengthSelect.value = String(wordLength);
 onReset();

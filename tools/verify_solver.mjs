@@ -1,8 +1,11 @@
 /*
- * Verification harness for site/solver.wasm and site/data/*.
- * Stages buffers like site/solver-worker.js, calls the 10-argument solve(),
- * decodes the packed result and filters candidates independently. Scenarios:
- * intro (status 0, stage 1, [intro]); bough-dough (status 0, stage 0, candidates {bough,dough}, guesses [dough,bough]).
+ * Verification harness for site/solver.wasm and site/data/{5,6}/.
+ * Stages buffers like site/solver-worker.js, calls the 10-argument solve()
+ * (five letters) or solve6() (six letters), decodes the packed result and
+ * filters candidates independently. Scenarios cover both word lengths:
+ * intro (five, status 0, stage 1, [intro]); bough-dough (five, status 0,
+ * stage 0, candidates {bough,dough}, guesses [dough,bough]); six-alerts
+ * (six, stage 0, candidates {alerts,alters}); six-achene (six, stage 1).
  */
 
 import { readFileSync } from "node:fs";
@@ -10,7 +13,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const RADIX = [1, 3, 9, 27, 81];
 const TOP_GUESSES = 5;
 const COLOR_CODES = { green: 1, yellow: 2, grey: 3 };
 const STATUS_NAMES = ["ok", "no match", "invalid input"];
@@ -19,6 +21,7 @@ const VALID_LEVELS = new Set([10, 20, 35, 40, 50, 55, 60, 70, 80]);
 
 const SCENARIOS = {
   intro: {
+    length: 5,
     history: [
       { word: "lanes", colors: ["grey", "grey", "yellow", "grey", "grey"] },
       { word: "droit", colors: ["grey", "yellow", "yellow", "yellow", "yellow"] },
@@ -27,6 +30,7 @@ const SCENARIOS = {
     expectStatus: 0, expectStage: 1, expectCandidates: ["intro"], expectGuessOrder: ["intro"],
   },
   "bough-dough": {
+    length: 5,
     history: [
       { word: "lanes", colors: ["grey", "grey", "grey", "grey", "grey"] },
       { word: "court", colors: ["grey", "green", "green", "grey", "grey"] },
@@ -34,18 +38,37 @@ const SCENARIOS = {
     expectStatus: 0, expectStage: 0, expectCandidates: ["bough", "dough"], expectGuessOrder: ["dough", "bough"],
     familiarityOrder: [["dough", "bough"]],
   },
+  "six-alerts": {
+    length: 6,
+    history: [
+      { word: "salter", colors: ["yellow", "yellow", "yellow", "yellow", "yellow", "yellow"] },
+    ],
+    expectStatus: 0, expectStage: 0, expectCandidates: ["alerts", "alters"],
+    expectGuessOrder: ["alerts", "alters"],
+    familiarityOrder: [["alerts", "alters"]],
+  },
+  "six-achene": {
+    length: 6,
+    history: [
+      { word: "aahing", colors: ["green", "grey", "green", "grey", "green", "grey"] },
+    ],
+    expectStatus: 0, expectStage: 1, expectCandidates: ["achene"], expectGuessOrder: ["achene"],
+  },
 };
 
-const DATA_FILES = {
-  words: "site/data/words.bin",
-  tier40: "site/data/tier40.bin",
-  tier70: "site/data/tier70.bin",
-  levels: "site/data/level.bin",
-  familiarity: "site/data/familiarity.bin",
-  wasm: "site/solver.wasm",
-};
+function dataFiles(length) {
+  const directory = path.join("site", "data", String(length));
+  return {
+    words: path.join(directory, "words.bin"),
+    tier40: path.join(directory, "tier40.bin"),
+    tier70: path.join(directory, "tier70.bin"),
+    levels: path.join(directory, "level.bin"),
+    familiarity: path.join(directory, "familiarity.bin"),
+    wasm: path.join("site", "solver.wasm"),
+  };
+}
 
-const USAGE = "usage: node tools/verify_solver.mjs [--scenario intro|bough-dough|all] [--expect-status N]\n"
+const USAGE = "usage: node tools/verify_solver.mjs [--scenario NAME|all] [--expect-status N]\n"
   + "       [--expect-candidate WORD] [--expect-guess-order W1,W2]\n"
   + "       (scenario defaults to all; explicit expectations are additional to the scenario's)";
 
@@ -74,7 +97,8 @@ function parseArgs(argv) {
       options.help = true;
     } else if (flag === "--scenario") {
       options.scenario = takeValue();
-      if (!["intro", "bough-dough", "all"].includes(options.scenario)) throw new Error("--scenario must be intro, bough-dough, or all");
+      if (options.scenario !== "all" && !(options.scenario in SCENARIOS))
+        throw new Error("--scenario must be one of " + Object.keys(SCENARIOS).join(", ") + ", or all");
     } else if (flag === "--expect-status") {
       const text = takeValue();
       const status = Number(text);
@@ -89,23 +113,23 @@ function parseArgs(argv) {
     }
   }
   for (const word of [...options.expectCandidates, ...(options.expectGuessOrder ?? [])])
-    if (!/^[a-z]{5}$/.test(word)) throw new Error(`expected word must be lowercase five letters: ${JSON.stringify(word)}`);
+    if (!/^[a-z]{5,6}$/.test(word)) throw new Error(`expected word must be lowercase five or six letters: ${JSON.stringify(word)}`);
   return options;
 }
 
-function loadBinaries() {
+function loadBinaries(length) {
   const files = {};
-  for (const [name, relPath] of Object.entries(DATA_FILES)) {
+  for (const [name, relPath] of Object.entries(dataFiles(length))) {
     files[name] = Uint8Array.from(readFileSync(path.join(ROOT, relPath)));
   }
   return files;
 }
 
-function validateData(files) {
+function validateData(files, length) {
   const errors = [];
-  const wordCount = Math.floor(files.words.length / 5);
+  const wordCount = Math.floor(files.words.length / length);
   const maskBytes = Math.ceil(wordCount / 8);
-  if (files.words.length % 5 !== 0) errors.push(`words.bin length ${files.words.length} is not a multiple of 5`);
+  if (files.words.length % length !== 0) errors.push(`words.bin length ${files.words.length} is not a multiple of ${length}`);
   if (wordCount < 1 || wordCount > 65535) errors.push(`word count ${wordCount} is outside 1..65535`);
   if (files.tier40.length !== maskBytes) errors.push(`tier40.bin has ${files.tier40.length} bytes, expected ${maskBytes}`);
   if (files.tier70.length !== maskBytes) errors.push(`tier70.bin has ${files.tier70.length} bytes, expected ${maskBytes}`);
@@ -114,9 +138,9 @@ function validateData(files) {
   if (errors.length > 0) return { errors };
 
   const words = Array.from({ length: wordCount }, (_, id) =>
-    String.fromCharCode(...files.words.subarray(id * 5, id * 5 + 5)),
+    String.fromCharCode(...files.words.subarray(id * length, id * length + length)),
   );
-  if (words.some((word) => !/^[a-z]{5}$/.test(word))) errors.push("word table contains an invalid five-letter word");
+  if (words.some((word) => !new RegExp(`^[a-z]{${length}}$`).test(word))) errors.push("word table contains an invalid " + length + "-letter word");
   if (words.some((word, id) => id > 0 && !(words[id - 1] < word))) errors.push("word table is not strictly sorted and duplicate-free");
 
   let count40 = 0;
@@ -154,28 +178,38 @@ function buildHistory(rows) {
   }));
 }
 
-function encodeHistory(history) {
-  const bytes = new Uint8Array(history.length * 6);
+function encodeHistory(history, length) {
+  const codeBytes = length === 5 ? 1 : 2;
+  const stride = length + codeBytes;
+  const bytes = new Uint8Array(history.length * stride);
   history.forEach((row, index) => {
     let pattern = 0;
-    for (let i = 0; i < 5; i += 1) {
-      bytes[index * 6 + i] = row.word.charCodeAt(i);
-      pattern += (row.colors[i] - 1) * RADIX[i];
+    let place = 1;
+    for (let i = 0; i < length; i += 1) {
+      bytes[index * stride + i] = row.word.charCodeAt(i);
+      pattern += (row.colors[i] - 1) * place;
+      place *= 3;
     }
-    bytes[index * 6 + 5] = pattern;
+    if (codeBytes === 1) {
+      bytes[index * stride + length] = pattern;
+    } else {
+      bytes[index * stride + length] = pattern & 0xff;
+      bytes[index * stride + length + 1] = (pattern >>> 8) & 0xff;
+    }
   });
   return bytes;
 }
 
 // Returns 1=green, 2=yellow, 3=grey using standard Wordle scoring.
 function scoreGuess(guess, answer) {
-  const result = [3, 3, 3, 3, 3];
+  const length = guess.length;
+  const result = Array(length).fill(3);
   const remaining = {};
-  for (let i = 0; i < 5; i += 1) {
+  for (let i = 0; i < length; i += 1) {
     if (guess[i] === answer[i]) result[i] = 1;
     else remaining[answer[i]] = (remaining[answer[i]] || 0) + 1;
   }
-  for (let i = 0; i < 5; i += 1) {
+  for (let i = 0; i < length; i += 1) {
     if (result[i] === 1) continue;
     const letter = guess[i];
     if (remaining[letter] > 0) {
@@ -192,10 +226,12 @@ function matchesHistory(word, history) {
   );
 }
 
-async function runSolver(files, words, historyBytes) {
+async function runSolver(files, words, historyBytes, length) {
   const { instance } = await WebAssembly.instantiate(files.wasm, {});
   const wasm = instance.exports;
-  for (const name of ["memory", "alloc_bytes", "free_bytes", "solve", "last_cost"])
+  const requiredExports = ["memory", "alloc_bytes", "free_bytes", "solve", "last_cost"];
+  if (length === 6) requiredExports.push("solve6");
+  for (const name of requiredExports)
     if (!(name in wasm)) throw new Error(`solver.wasm is missing export ${name}`);
 
   const stageBytes = (bytes) => {
@@ -218,7 +254,8 @@ async function runSolver(files, words, historyBytes) {
 
   let packed;
   try {
-    packed = wasm.solve(
+    const solveExport = length === 6 ? wasm.solve6 : wasm.solve;
+    packed = solveExport(
       wordsPtr, words.length, tier40Ptr, tier70Ptr, levelsPtr, familiarityPtr,
       historyPtr, historyBytes.length, outputPtr, TOP_GUESSES,
     );
@@ -266,14 +303,21 @@ function fail(problems) {
 
 async function runScenario(name, scenario, files, words, familiarity, options) {
   const problems = [];
+  const length = scenario.length;
   const history = buildHistory(scenario.history);
-  const historyBytes = encodeHistory(history);
-  const historySummary = history.map((row, index) => `${row.word.toUpperCase()} [${row.colors.join(",")}]->${historyBytes[index * 6 + 5]}`).join("; ");
+  const historyBytes = encodeHistory(history, length);
+  const stride = length + (length === 5 ? 1 : 2);
+  const historySummary = history.map((row, index) => {
+    const code = length === 5
+      ? historyBytes[index * stride + length]
+      : historyBytes[index * stride + length] | (historyBytes[index * stride + length + 1] << 8);
+    return `${row.word.toUpperCase()} [${row.colors.join(",")}]->${code}`;
+  }).join("; ");
 
   console.log(`\n== scenario: ${name} ==`);
   console.log(`history (green=1, yellow=2, grey=3): ${historySummary}; hex=${toHex(historyBytes)}`);
 
-  const result = await runSolver(files, words, historyBytes);
+  const result = await runSolver(files, words, historyBytes, length);
   const staging = ["words", "tier40", "tier70", "levels", "familiarity", "output", "history"].map((field) => `${field}@0x${result[`${field}Ptr`].toString(16)}`).join(" ");
   const packed = `0x${(result.packed >>> 0).toString(16).padStart(8, "0")}`;
   console.log(`staging: ${staging}`);
@@ -317,22 +361,33 @@ async function main() {
     return;
   }
 
-  const files = loadBinaries();
   console.log("Wordlestrategy solver verification");
-  const validation = validateData(files);
-  if (validation.errors.length > 0) {
-    console.log("data: FAILED");
-    fail(validation.errors);
+  const datasets = new Map();
+  const dataProblems = [];
+  for (const length of [5, 6]) {
+    const files = loadBinaries(length);
+    const validation = validateData(files, length);
+    if (validation.errors.length > 0) {
+      console.log(`data[${length}]: FAILED`);
+      for (const error of validation.errors) dataProblems.push(`[${length}] ${error}`);
+      continue;
+    }
+    const { words, wordCount, maskBytes, count40, count70, familiarity, missingFamiliarity } = validation;
+    console.log(`data[${length}]: OK - ${wordCount} words (${files.words.length} B), ${maskBytes}-byte tier masks, ${files.levels.length} levels; tier40=${count40}, tier70=${count70}`);
+    console.log(`familiarity[${length}]: ${wordCount} u16 LE entries; present=${wordCount - missingFamiliarity}, missing=${missingFamiliarity} (65535)`);
+    datasets.set(length, { files, words, familiarity });
+  }
+  if (dataProblems.length > 0) {
+    fail(dataProblems);
     return;
   }
-  const { words, wordCount, maskBytes, count40, count70, familiarity, missingFamiliarity } = validation;
-  console.log(`data: OK - ${wordCount} words (${files.words.length} B), ${maskBytes}-byte tier masks, ${files.levels.length} levels; tier40=${count40}, tier70=${count70}`);
-  console.log(`familiarity: ${wordCount} u16 LE entries; present=${wordCount - missingFamiliarity}, missing=${missingFamiliarity} (65535)`);
 
   const scenarioNames = options.scenario === "all" ? Object.keys(SCENARIOS) : [options.scenario];
   const problems = [];
   for (const name of scenarioNames) {
-    const scenarioProblems = await runScenario(name, SCENARIOS[name], files, words, familiarity, options);
+    const scenario = SCENARIOS[name];
+    const dataset = datasets.get(scenario.length);
+    const scenarioProblems = await runScenario(name, scenario, dataset.files, dataset.words, dataset.familiarity, options);
     if (scenarioProblems.length === 0) console.log(`scenario ${name}: PASS`);
     else {
       console.log(`scenario ${name}: FAIL (${scenarioProblems.length})`);

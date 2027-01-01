@@ -2,36 +2,40 @@
  *
  * The WASM kernel computes up to five next guesses from the current candidate
  * set.  It has no host imports; the worker stages data and history in linear
- * memory and calls the exported `solve` function.
+ * memory and calls the exported `solve` (five letters) or `solve6` (six
+ * letters) function.  Each word length has its own data directory.
  */
 
-const PATTERN_RADIX = [1, 3, 9, 27, 81];
 const TOP_GUESSES = 5;
+const WORD_LENGTHS = [5, 6];
 
 let kernelPromise = null;
+let kernelLength = 0;
 
 function fail(message) {
   return new Error(message);
 }
 
-function decodeWord(words, id) {
-  const start = id * 5;
-  return String.fromCharCode(
-    words[start],
-    words[start + 1],
-    words[start + 2],
-    words[start + 3],
-    words[start + 4],
-  );
+function decodeWord(words, id, length) {
+  const start = id * length;
+  let word = "";
+  for (let i = 0; i < length; i += 1) {
+    word += String.fromCharCode(words[start + i]);
+  }
+  return word;
 }
 
-async function initialise() {
+async function initialise(length) {
+  if (!WORD_LENGTHS.includes(length)) {
+    throw fail("unsupported word length: " + length);
+  }
+  const dataDirectory = "./data/" + length + "/";
   const [wordsResponse, tier40Response, tier70Response, levelResponse, familiarityResponse, wasmResponse] = await Promise.all([
-    fetch("./data/words.bin"),
-    fetch("./data/tier40.bin"),
-    fetch("./data/tier70.bin"),
-    fetch("./data/level.bin"),
-    fetch("./data/familiarity.bin"),
+    fetch(dataDirectory + "words.bin"),
+    fetch(dataDirectory + "tier40.bin"),
+    fetch(dataDirectory + "tier70.bin"),
+    fetch(dataDirectory + "level.bin"),
+    fetch(dataDirectory + "familiarity.bin"),
     fetch("./solver.wasm"),
   ]);
 
@@ -55,10 +59,10 @@ async function initialise() {
   const tier70 = new Uint8Array(tier70Buffer);
   const levels = new Uint8Array(levelBuffer);
   const familiarity = new Uint8Array(familiarityBuffer);
-  if (words.length % 5 !== 0) {
+  if (words.length % length !== 0) {
     throw fail("words.bin has an invalid length");
   }
-  const wordCount = words.length / 5;
+  const wordCount = words.length / length;
   const maskBytes = Math.ceil(wordCount / 8);
   if (wordCount === 0 || wordCount > 65535) {
     throw fail("words.bin has an unsupported word count");
@@ -75,7 +79,9 @@ async function initialise() {
 
   const { instance } = await WebAssembly.instantiate(wasmBuffer, {});
   const exports = instance.exports;
-  for (const name of ["memory", "alloc_bytes", "free_bytes", "solve"]) {
+  const requiredExports = ["memory", "alloc_bytes", "free_bytes", "solve"];
+  if (length === 6) requiredExports.push("solve6");
+  for (const name of requiredExports) {
     if (!(name in exports)) {
       throw fail(`solver.wasm is missing export ${name}`);
     }
@@ -120,6 +126,7 @@ async function initialise() {
     exports,
     words,
     wordCount,
+    length,
     wordsPointer,
     tier40Pointer,
     tier70Pointer,
@@ -129,41 +136,40 @@ async function initialise() {
   };
 }
 
-function getKernel() {
-  if (kernelPromise === null) {
-    kernelPromise = initialise().catch((error) => {
-      kernelPromise = null;
+function getKernel(length) {
+  if (kernelPromise === null || kernelLength !== length) {
+    kernelLength = length;
+    kernelPromise = initialise(length).catch((error) => {
+      if (kernelLength === length) kernelPromise = null;
       throw error;
     });
   }
   return kernelPromise;
 }
 
-// Start loading the word data and WASM as soon as the worker is created so
-// the first click does not pay for the network round trips.
-getKernel()
-  .then(() => self.postMessage({ type: "ready" }))
-  .catch((error) => self.postMessage({ type: "fatal", error: String(error) }));
-
-function encodeHistory(history) {
+function encodeHistory(history, length) {
   if (!Array.isArray(history)) {
     throw fail("history must be an array");
   }
 
-  const encoded = new Uint8Array(history.length * 6);
+  // Five-letter pattern codes fit in one byte; six-letter codes need two.
+  const codeBytes = length === 5 ? 1 : 2;
+  const stride = length + codeBytes;
+  const encoded = new Uint8Array(history.length * stride);
   for (let rowIndex = 0; rowIndex < history.length; rowIndex += 1) {
     const row = history[rowIndex];
     const word = row && row.word;
     const colors = row && row.colors;
-    if (typeof word !== "string" || word.length !== 5) {
-      throw fail("each history word must have five letters");
+    if (typeof word !== "string" || word.length !== length) {
+      throw fail("each history word must have " + length + " letters");
     }
-    if (!Array.isArray(colors) || colors.length !== 5) {
-      throw fail("each history row must have five colors");
+    if (!Array.isArray(colors) || colors.length !== length) {
+      throw fail("each history row must have " + length + " colors");
     }
 
     let patternCode = 0;
-    for (let i = 0; i < 5; i += 1) {
+    let place = 1;
+    for (let i = 0; i < length; i += 1) {
       const code = word.charCodeAt(i);
       if (code < 97 || code > 122) {
         throw fail("history words must be lowercase ASCII letters");
@@ -172,10 +178,16 @@ function encodeHistory(history) {
       if (color !== 1 && color !== 2 && color !== 3) {
         throw fail("history colors must be 1, 2, or 3");
       }
-      encoded[rowIndex * 6 + i] = code;
-      patternCode += (color - 1) * PATTERN_RADIX[i];
+      encoded[rowIndex * stride + i] = code;
+      patternCode += (color - 1) * place;
+      place *= 3;
     }
-    encoded[rowIndex * 6 + 5] = patternCode;
+    if (codeBytes === 1) {
+      encoded[rowIndex * stride + length] = patternCode;
+    } else {
+      encoded[rowIndex * stride + length] = patternCode & 0xff;
+      encoded[rowIndex * stride + length + 1] = (patternCode >>> 8) & 0xff;
+    }
   }
   return encoded;
 }
@@ -183,7 +195,7 @@ function encodeHistory(history) {
 function solve(message) {
   const kernel = message.kernel;
 
-  const history = encodeHistory(message.history || []);
+  const history = encodeHistory(message.history || [], kernel.length);
   const historyPointer = kernel.exports.alloc_bytes(history.length);
   if (historyPointer === 0) {
     throw fail("could not allocate the history buffer");
@@ -194,7 +206,8 @@ function solve(message) {
       new Uint8Array(kernel.exports.memory.buffer, historyPointer, history.length).set(history);
     }
 
-    const packed = kernel.exports.solve(
+    const solveExport = kernel.length === 6 ? kernel.exports.solve6 : kernel.exports.solve;
+    const packed = solveExport(
       kernel.wordsPointer,
       kernel.wordCount,
       kernel.tier40Pointer,
@@ -219,7 +232,7 @@ function solve(message) {
       );
       return {
         ok: true,
-        guesses: Array.from(ids, (id) => decodeWord(kernel.words, id)),
+        guesses: Array.from(ids, (id) => decodeWord(kernel.words, id, kernel.length)),
         tier,
         cost: kernel.exports.last_cost(),
       };
@@ -245,13 +258,25 @@ function solve(message) {
 
 self.onmessage = async (event) => {
   const message = event.data;
-  if (!message || message.type !== "solve") {
+  if (!message || (message.type !== "solve" && message.type !== "load")) {
+    return;
+  }
+
+  const length = message.length === 6 ? 6 : 5;
+
+  if (message.type === "load") {
+    try {
+      await getKernel(length);
+      self.postMessage({ type: "ready", length });
+    } catch (error) {
+      self.postMessage({ type: "fatal", length, error: String(error) });
+    }
     return;
   }
 
   const id = message.id;
   try {
-    const kernel = await getKernel();
+    const kernel = await getKernel(length);
     const result = solve({ ...message, kernel });
     self.postMessage({ type: "result", id, ...result });
   } catch (error) {

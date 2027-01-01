@@ -22,7 +22,6 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const NONE: u16 = u16::MAX;
-const PATTERN_COUNT: usize = 243;
 const EPS: f64 = 1e-12;
 const RATIO: f64 = 0.85;
 
@@ -31,6 +30,64 @@ const STATUS_NO_MATCH: i32 = 1;
 const STATUS_INVALID: i32 = 2;
 
 static LAST_COST_BITS: AtomicU64 = AtomicU64::new(0);
+
+const fn pattern_count<const L: usize>() -> usize {
+    let mut count = 1usize;
+    let mut i = 0usize;
+    while i < L {
+        count *= 3;
+        i += 1;
+    }
+    count
+}
+
+/// Storage for one base-3 Wordle pattern code.  Five-letter patterns fit in a
+/// byte (243 values); six-letter patterns need 729 values, so they use u16.
+trait PatternCode: Copy + PartialEq {
+    const BYTES: usize;
+
+    fn from_usize(value: usize) -> Self;
+    fn as_usize(self) -> usize;
+    fn from_le_bytes(bytes: &[u8]) -> Self;
+}
+
+impl PatternCode for u8 {
+    const BYTES: usize = 1;
+
+    #[inline(always)]
+    fn from_usize(value: usize) -> Self {
+        value as u8
+    }
+
+    #[inline(always)]
+    fn as_usize(self) -> usize {
+        self as usize
+    }
+
+    #[inline(always)]
+    fn from_le_bytes(bytes: &[u8]) -> Self {
+        bytes[0]
+    }
+}
+
+impl PatternCode for u16 {
+    const BYTES: usize = 2;
+
+    #[inline(always)]
+    fn from_usize(value: usize) -> Self {
+        value as u16
+    }
+
+    #[inline(always)]
+    fn as_usize(self) -> usize {
+        self as usize
+    }
+
+    #[inline(always)]
+    fn from_le_bytes(bytes: &[u8]) -> Self {
+        u16::from_le_bytes([bytes[0], bytes[1]])
+    }
+}
 
 struct FnvHasher(u64);
 
@@ -57,69 +114,62 @@ type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FnvHasher>>;
 type Memo = FastMap<Vec<u16>, (f64, u32)>;
 
 #[inline]
-fn word_array(words: &[u8], word_id: u32) -> [u8; 5] {
-    let start = word_id as usize * 5;
-    [
-        words[start],
-        words[start + 1],
-        words[start + 2],
-        words[start + 3],
-        words[start + 4],
-    ]
+fn word_array<const L: usize>(words: &[u8], word_id: u32) -> [u8; L] {
+    let start = word_id as usize * L;
+    let mut word = [0u8; L];
+    word.copy_from_slice(&words[start..start + L]);
+    word
 }
 
 /// Wordle scoring encoded in base 3 (green = 0, yellow = 1, grey = 2).
 /// This matches `fast_pattern_code` in `wordle_fast.jl`.
 #[inline(always)]
-fn pattern_code(guess: &[u8; 5], answer: &[u8; 5]) -> u8 {
-    let mut yellow_mask: u8 = 0;
-    let mut code: u16 = 0;
-    let mut place: u16 = 1;
+fn pattern_code<const L: usize, C: PatternCode>(guess: &[u8; L], answer: &[u8; L]) -> C {
+    let mut remaining = [0u8; 26];
+    for &letter in answer {
+        remaining[(letter - b'a') as usize] += 1;
+    }
 
-    for i in 0..5 {
-        let gi = guess[i];
-        let digit: u16 = if gi == answer[i] {
+    // Green matches consume the matching occurrence before yellows are
+    // awarded, exactly as in the previous O(L^2) scorer.
+    for i in 0..L {
+        if guess[i] == answer[i] {
+            remaining[(guess[i] - b'a') as usize] -= 1;
+        }
+    }
+
+    let mut code = 0usize;
+    let mut place = 1usize;
+    for i in 0..L {
+        let digit = if guess[i] == answer[i] {
             0
         } else {
-            let mut total = 0u16;
-            let mut greens = 0u16;
-            for j in 0..5 {
-                if answer[j] == gi {
-                    total += 1;
-                    if guess[j] == gi {
-                        greens += 1;
-                    }
-                }
-            }
-
-            let mut yellows = 0u16;
-            for j in 0..i {
-                if (yellow_mask & (1u8 << j)) != 0 && guess[j] == gi {
-                    yellows += 1;
-                }
-            }
-
-            if total - greens - yellows > 0 {
-                yellow_mask |= 1u8 << i;
+            let count = &mut remaining[(guess[i] - b'a') as usize];
+            if *count > 0 {
+                *count -= 1;
                 1
             } else {
                 2
             }
         };
-
         code += digit * place;
         place *= 3;
     }
-
-    code as u8
+    C::from_usize(code)
 }
 
 #[inline]
-fn history_matches(words: &[u8], history: &[u8], word_id: u32) -> bool {
-    let answer = word_array(words, word_id);
-    for entry in history.chunks_exact(6) {
-        let guess = [entry[0], entry[1], entry[2], entry[3], entry[4]];
-        if pattern_code(&guess, &answer) != entry[5] {
+fn history_matches<const L: usize, C: PatternCode>(
+    words: &[u8],
+    history: &[u8],
+    word_id: u32,
+) -> bool {
+    let answer = word_array::<L>(words, word_id);
+    let stride = L + C::BYTES;
+    for entry in history.chunks_exact(stride) {
+        let mut guess = [0u8; L];
+        guess.copy_from_slice(&entry[..L]);
+        if pattern_code::<L, C>(&guess, &answer) != C::from_le_bytes(&entry[L..]) {
             return false;
         }
     }
@@ -131,7 +181,7 @@ fn mask_bit(mask: &[u8], word_id: u32) -> bool {
     (mask[word_id as usize / 8] & (1u8 << (word_id as usize % 8))) != 0
 }
 
-fn filter_candidates(
+fn filter_candidates<const L: usize, C: PatternCode>(
     words: &[u8],
     history: &[u8],
     word_count: usize,
@@ -143,23 +193,27 @@ fn filter_candidates(
             Some(mask) => mask_bit(mask, word_id),
             None => true,
         };
-        if in_set && history_matches(words, history, word_id) {
+        if in_set && history_matches::<L, C>(words, history, word_id) {
             out.push(word_id);
         }
     }
     out
 }
 
-fn build_pattern_table(words: &[u8], candidates: &[u32], guess_pool: &[u32]) -> Vec<u8> {
+fn build_pattern_table<const L: usize, C: PatternCode>(
+    words: &[u8],
+    candidates: &[u32],
+    guess_pool: &[u32],
+) -> Vec<C> {
     let a = candidates.len();
     let g = guess_pool.len();
-    let mut table = vec![0u8; a * g];
+    let mut table = vec![C::from_usize(0); a * g];
     for (g_index, &guess_id) in guess_pool.iter().enumerate() {
-        let guess = word_array(words, guess_id);
+        let guess = word_array::<L>(words, guess_id);
         let base = g_index * a;
         for (c_index, &candidate_id) in candidates.iter().enumerate() {
-            let answer = word_array(words, candidate_id);
-            table[base + c_index] = pattern_code(&guess, &answer);
+            let answer = word_array::<L>(words, candidate_id);
+            table[base + c_index] = pattern_code::<L, C>(&guess, &answer);
         }
     }
     table
@@ -179,11 +233,11 @@ fn endgame_two(state: &[u16], candidate_globals: &[u32], guess_rank: &[u16]) -> 
 }
 
 #[inline]
-fn endgame_three(
+fn endgame_three<C: PatternCode>(
     state: &[u16],
     candidate_globals: &[u32],
     guess_rank: &[u16],
-    table: &[u8],
+    table: &[C],
     a: usize,
 ) -> (f64, u32) {
     let mut best: Option<u16> = None;
@@ -224,10 +278,10 @@ fn endgame_three(
     }
 }
 
-fn fast_opt(
+fn fast_opt<const L: usize, C: PatternCode>(
     state: Vec<u16>,
     pool: &[u16],
-    table: &[u8],
+    table: &[C],
     a: usize,
     candidate_globals: &[u32],
     guess_globals: &[u32],
@@ -273,7 +327,7 @@ fn fast_opt(
     let mut sumsqs = vec![0u32; m];
     let mut bucket_count = vec![0u16; m];
     let mut has_green = vec![false; m];
-    let mut counts = [0u16; PATTERN_COUNT];
+    let mut counts = vec![0u16; pattern_count::<L>()];
 
     let mut informative: Vec<usize> = Vec::with_capacity(m);
     let mut min_al = f64::INFINITY;
@@ -285,7 +339,7 @@ fn fast_opt(
         let base = column as usize * a;
 
         for &row in &state {
-            let code = table[base + row as usize] as usize;
+            let code = table[base + row as usize].as_usize();
             let previous = counts[code];
             if previous == 0 {
                 buckets += 1;
@@ -343,7 +397,7 @@ fn fast_opt(
             .then(left.cmp(&right))
     });
 
-    let mut buckets: Vec<Vec<u16>> = (0..PATTERN_COUNT).map(|_| Vec::new()).collect();
+    let mut buckets: Vec<Vec<u16>> = (0..pattern_count::<L>()).map(|_| Vec::new()).collect();
     let mut used: Vec<u16> = Vec::new();
     let mut best_cost = f64::INFINITY;
     let mut best_guess: Option<u32> = None;
@@ -359,7 +413,7 @@ fn fast_opt(
         used.clear();
 
         for &row in &state {
-            let code = table[base + row as usize] as usize;
+            let code = table[base + row as usize].as_usize();
             if buckets[code].is_empty() {
                 used.push(code as u16);
             }
@@ -395,7 +449,7 @@ fn fast_opt(
             let bucket_lb = (kf / nf) * (2.0 - 1.0 / kf);
 
             let sub: Vec<u16> = bucket.clone();
-            let (sub_cost, _) = fast_opt(
+            let (sub_cost, _) = fast_opt::<L, C>(
                 sub,
                 &filtered_pool,
                 table,
@@ -457,10 +511,10 @@ fn compare_rank(
 /// Like `fast_opt`, but returns up to `top_k` root guesses ordered by expected
 /// cost, then word familiarity rank, then SCOWL source level, then word id.
 /// Recursive subproblems still use the single-best solver.
-fn fast_opt_top(
+fn fast_opt_top<const L: usize, C: PatternCode>(
     state: Vec<u16>,
     pool: &[u16],
-    table: &[u8],
+    table: &[C],
     a: usize,
     candidate_globals: &[u32],
     guess_globals: &[u32],
@@ -503,7 +557,7 @@ fn fast_opt_top(
     let mut sumsqs = vec![0u32; m];
     let mut bucket_count = vec![0u16; m];
     let mut has_green = vec![false; m];
-    let mut counts = [0u16; PATTERN_COUNT];
+    let mut counts = vec![0u16; pattern_count::<L>()];
 
     let mut informative: Vec<usize> = Vec::with_capacity(m);
     let mut min_al = f64::INFINITY;
@@ -515,7 +569,7 @@ fn fast_opt_top(
         let base = column as usize * a;
 
         for &row in &state {
-            let code = table[base + row as usize] as usize;
+            let code = table[base + row as usize].as_usize();
             let previous = counts[code];
             if previous == 0 {
                 buckets += 1;
@@ -572,7 +626,7 @@ fn fast_opt_top(
             .then(left.cmp(&right))
     });
 
-    let mut buckets: Vec<Vec<u16>> = (0..PATTERN_COUNT).map(|_| Vec::new()).collect();
+    let mut buckets: Vec<Vec<u16>> = (0..pattern_count::<L>()).map(|_| Vec::new()).collect();
     let mut used: Vec<u16> = Vec::new();
     let mut top: Vec<(f64, u32, u16)> = Vec::new();
 
@@ -597,7 +651,7 @@ fn fast_opt_top(
         used.clear();
 
         for &row in &state {
-            let code = table[base + row as usize] as usize;
+            let code = table[base + row as usize].as_usize();
             if buckets[code].is_empty() {
                 used.push(code as u16);
             }
@@ -633,7 +687,7 @@ fn fast_opt_top(
             let bucket_lb = (kf / nf) * (2.0 - 1.0 / kf);
 
             let sub: Vec<u16> = bucket.clone();
-            let (sub_cost, _) = fast_opt(
+            let (sub_cost, _) = fast_opt::<L, C>(
                 sub,
                 &filtered_pool,
                 table,
@@ -715,7 +769,9 @@ pub extern "C" fn last_cost() -> f64 {
     f64::from_bits(LAST_COST_BITS.load(Ordering::Relaxed))
 }
 
-/// Solve one Wordle state and write up to five guesses to `out_ptr`.
+/// Solve one five-letter Wordle state and write up to five guesses to
+/// `out_ptr`.  This is the original ten-argument export; `solve6` is the same
+/// pipeline for six-letter words.
 ///
 /// * `words_ptr`: `word_count * 5` bytes, sorted lowercase words (SCOWL 80).
 /// * `tier40_ptr` / `tier70_ptr`: bitsets of `ceil(word_count / 8)` bytes
@@ -728,7 +784,7 @@ pub extern "C" fn last_cost() -> f64 {
 ///   word's familiarity rank; lower values are more familiar and 65535 marks a
 ///   word absent from the frequency data.  Used to break expected-cost ties.
 /// * `history_ptr` / `history_len`: 6-byte entries: five ASCII letters and
-///   the base-3 pattern code (green = 0, yellow = 1, grey = 2).
+///   the base-3 pattern code (green = 0, yellow = 1, grey = 2), one byte.
 /// * `out_ptr` / `out_capacity`: destination for global word ids, up to
 ///   `TOP_GUESSES`.
 ///
@@ -757,6 +813,74 @@ pub unsafe extern "C" fn solve(
     out_ptr: *mut u32,
     out_capacity: u32,
 ) -> i32 {
+    unsafe {
+        solve_impl::<5, u8>(
+            words_ptr,
+            word_count,
+            tier40_ptr,
+            tier70_ptr,
+            levels_ptr,
+            familiarity_ptr,
+            history_ptr,
+            history_len,
+            out_ptr,
+            out_capacity,
+        )
+    }
+}
+
+/// The six-letter twin of [`solve`].
+///
+/// `words_ptr` is `word_count * 6` bytes, words are six lowercase letters,
+/// and history entries are 8 bytes: six ASCII letters followed by the
+/// little-endian u16 base-3 pattern code (3^6 = 729 values).  Every other
+/// argument and the tier, tie-break, and result conventions match `solve`.
+///
+/// # Safety
+/// The pointers must be valid for the stated lengths for the duration of the
+/// call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn solve6(
+    words_ptr: *const u8,
+    word_count: u32,
+    tier40_ptr: *const u8,
+    tier70_ptr: *const u8,
+    levels_ptr: *const u8,
+    familiarity_ptr: *const u16,
+    history_ptr: *const u8,
+    history_len: u32,
+    out_ptr: *mut u32,
+    out_capacity: u32,
+) -> i32 {
+    unsafe {
+        solve_impl::<6, u16>(
+            words_ptr,
+            word_count,
+            tier40_ptr,
+            tier70_ptr,
+            levels_ptr,
+            familiarity_ptr,
+            history_ptr,
+            history_len,
+            out_ptr,
+            out_capacity,
+        )
+    }
+}
+
+unsafe fn solve_impl<const L: usize, C: PatternCode>(
+    words_ptr: *const u8,
+    word_count: u32,
+    tier40_ptr: *const u8,
+    tier70_ptr: *const u8,
+    levels_ptr: *const u8,
+    familiarity_ptr: *const u16,
+    history_ptr: *const u8,
+    history_len: u32,
+    out_ptr: *mut u32,
+    out_capacity: u32,
+) -> i32 {
+    let stride = L + C::BYTES;
     if words_ptr.is_null()
         || tier40_ptr.is_null()
         || tier70_ptr.is_null()
@@ -769,13 +893,13 @@ pub unsafe extern "C" fn solve(
     {
         return pack_result(STATUS_INVALID, 0, 0);
     }
-    if history_len % 6 != 0 || (history_len > 0 && history_ptr.is_null()) {
+    if history_len as usize % stride != 0 || (history_len > 0 && history_ptr.is_null()) {
         return pack_result(STATUS_INVALID, 0, 0);
     }
 
     let n = word_count as usize;
     let mask_bytes = (n + 7) / 8;
-    let words = unsafe { std::slice::from_raw_parts(words_ptr, n * 5) };
+    let words = unsafe { std::slice::from_raw_parts(words_ptr, n * L) };
     let tier40 = unsafe { std::slice::from_raw_parts(tier40_ptr, mask_bytes) };
     let tier70 = unsafe { std::slice::from_raw_parts(tier70_ptr, mask_bytes) };
     let levels = unsafe { std::slice::from_raw_parts(levels_ptr, n) };
@@ -787,9 +911,9 @@ pub unsafe extern "C" fn solve(
     };
     let top_k = (out_capacity as usize).min(TOP_GUESSES);
 
-    for entry in history.chunks_exact(6) {
-        if entry[5] >= PATTERN_COUNT as u8
-            || entry[..5]
+    for entry in history.chunks_exact(stride) {
+        if C::from_le_bytes(&entry[L..]).as_usize() >= pattern_count::<L>()
+            || entry[..L]
                 .iter()
                 .any(|&byte| !(b'a'..=b'z').contains(&byte))
         {
@@ -798,13 +922,13 @@ pub unsafe extern "C" fn solve(
     }
 
     let mut stage = 0u8;
-    let mut candidates = filter_candidates(words, history, n, Some(tier40));
+    let mut candidates = filter_candidates::<L, C>(words, history, n, Some(tier40));
     if candidates.is_empty() {
         stage = 1;
-        candidates = filter_candidates(words, history, n, Some(tier70));
+        candidates = filter_candidates::<L, C>(words, history, n, Some(tier70));
         if candidates.is_empty() {
             stage = 2;
-            candidates = filter_candidates(words, history, n, None);
+            candidates = filter_candidates::<L, C>(words, history, n, None);
             if candidates.is_empty() {
                 LAST_COST_BITS.store(f64::NAN.to_bits(), Ordering::Relaxed);
                 return pack_result(STATUS_NO_MATCH, stage, 0);
@@ -826,7 +950,7 @@ pub unsafe extern "C" fn solve(
         return pack_result(STATUS_INVALID, stage, 0);
     }
 
-    let table = build_pattern_table(words, &candidates, &guess_pool);
+    let table = build_pattern_table::<L, C>(words, &candidates, &guess_pool);
 
     let mut guess_rank = vec![NONE; n];
     for (index, &guess_id) in guess_pool.iter().enumerate() {
@@ -845,7 +969,7 @@ pub unsafe extern "C" fn solve(
         candidate_mask[(candidate / 8) as usize] |= 1u8 << (candidate % 8);
     }
 
-    let mut results = fast_opt_top(
+    let mut results = fast_opt_top::<L, C>(
         root_state.clone(),
         &root_pool,
         &table,
@@ -877,7 +1001,7 @@ pub unsafe extern "C" fn solve(
             mask_bit(&candidate_mask, *guess_id) || *cost < best_candidate_cost - EPS
         });
     } else {
-        let candidate_results = fast_opt_top(
+        let candidate_results = fast_opt_top::<L, C>(
             root_state,
             &root_pool,
             &table,
@@ -944,4 +1068,83 @@ pub unsafe extern "C" fn solve(
     }
 
     pack_result(STATUS_OK, stage, count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The original O(L^2) scorer, kept here as an independent oracle.
+    fn reference_pattern<const L: usize>(guess: &[u8; L], answer: &[u8; L]) -> usize {
+        let mut yellow_mask = 0u32;
+        let mut code = 0usize;
+        let mut place = 1usize;
+        for i in 0..L {
+            let gi = guess[i];
+            let digit = if gi == answer[i] {
+                0
+            } else {
+                let mut total = 0usize;
+                let mut greens = 0usize;
+                for j in 0..L {
+                    if answer[j] == gi {
+                        total += 1;
+                        if guess[j] == gi {
+                            greens += 1;
+                        }
+                    }
+                }
+                let mut yellows = 0usize;
+                for j in 0..i {
+                    if yellow_mask & (1 << j) != 0 && guess[j] == gi {
+                        yellows += 1;
+                    }
+                }
+                if total - greens - yellows > 0 {
+                    yellow_mask |= 1 << i;
+                    1
+                } else {
+                    2
+                }
+            };
+            code += digit * place;
+            place *= 3;
+        }
+        code
+    }
+
+    fn check_words<const L: usize>(words: &[&str]) {
+        for guess in words {
+            let guess: [u8; L] = guess.as_bytes().try_into().unwrap();
+            for answer in words {
+                let answer: [u8; L] = answer.as_bytes().try_into().unwrap();
+                let expected = reference_pattern::<L>(&guess, &answer);
+                if L == 5 {
+                    assert_eq!(
+                        pattern_code::<L, u8>(&guess, &answer) as usize,
+                        expected,
+                        "u8 scoring {:?} / {:?}",
+                        String::from_utf8_lossy(&guess),
+                        String::from_utf8_lossy(&answer)
+                    );
+                }
+                assert_eq!(
+                    pattern_code::<L, u16>(&guess, &answer) as usize,
+                    expected,
+                    "u16 scoring {:?} / {:?}",
+                    String::from_utf8_lossy(&guess),
+                    String::from_utf8_lossy(&answer)
+                );
+                assert!(expected < pattern_count::<L>());
+            }
+        }
+    }
+
+    #[test]
+    fn patterns_match_the_reference_scorer() {
+        check_words::<5>(&["crane", "eerie", "geese", "array", "abbey", "admin"]);
+        check_words::<6>(&["salter", "eeriee", "geesee", "banana", "ananas", "decode"]);
+        assert_eq!(pattern_count::<5>(), 243);
+        assert_eq!(pattern_count::<6>(), 729);
+    }
 }
