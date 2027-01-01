@@ -36,6 +36,8 @@ Equal expected-cost guesses are ordered by familiarity rank, then SCOWL source l
 
 For the selected word length, the online solver starts with size 40 candidate answers and size 70 allowed guesses. If no size 40 candidate matches the clues, it widens the candidates to size 70; if no size 70 candidate matches, it widens both candidates and guesses to size 80. The site's word-length selector switches between the five- and six-letter datasets and resets the board. `tools/verify_solver.mjs` checks the data and WASM solver for both lengths.
 
+The six-letter pattern table is stored as a 9-bit packed bucket alphabet rather than a dense 16-bit matrix; see [SPARSITY.md](SPARSITY.md) for the encoding and measurements.
+
 These are SCOWL-derived lists, not the official Wordle dictionary. Other official Wordle answers are still absent because SCOWL records them only with accents (for example `melee`, `saute`), only as variant-2, variant-3, or British spellings (for example `donut`, `leant`, `fibre`), or not at all (`cyber`), and many official allowed guesses are likewise absent.
 
 SCOWL's licence permits use, modification, and distribution with the accompanying copyright and permission notice; see [SCOWL-COPYRIGHT.txt](SCOWL-COPYRIGHT.txt) (a copy is also served with the site). The FrequencyWords-derived rank data is distributed under CC BY-SA 4.0; see [FREQUENCY-COPYRIGHT.txt](FREQUENCY-COPYRIGHT.txt) (a copy is also served with the site). The lists and ranks are included without any warranty.

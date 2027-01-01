@@ -3,6 +3,9 @@
 //! This is a port of the AL-pruned expected-guesses search in
 //! `wordle_fast.jl`, with a tighter data layout for WebAssembly.  All word
 //! data and history are supplied through linear memory by the JS worker.
+//! Five-letter tables store dense `u8` pattern codes.  Six-letter tables use a
+//! 9-bit packed bucket alphabet: response patterns are remapped per guess and
+//! globally singleton patterns share one sentinel id (see `build_packed_six`).
 //!
 //! `solve` returns a packed i32:
 //!
@@ -86,6 +89,29 @@ impl PatternCode for u16 {
     #[inline(always)]
     fn from_le_bytes(bytes: &[u8]) -> Self {
         u16::from_le_bytes([bytes[0], bytes[1]])
+    }
+}
+
+/// Marker returned for a response pattern that occurs for exactly one candidate
+/// in the whole table.  Such patterns do not need distinct identifiers: the
+/// solver only needs to know how many singleton branches a guess has.
+const SINGLETON: usize = usize::MAX;
+
+trait PatternTable {
+    /// `guess_index` is a row of the table (a guess-pool index), and
+    /// `candidate_index` is a column (an index into the candidate list).
+    fn get(&self, guess_index: usize, candidate_index: usize) -> usize;
+}
+
+struct DenseTable<C> {
+    data: Vec<C>,
+    candidates: usize,
+}
+
+impl<C: PatternCode> PatternTable for DenseTable<C> {
+    #[inline(always)]
+    fn get(&self, guess_index: usize, candidate_index: usize) -> usize {
+        self.data[guess_index * self.candidates + candidate_index].as_usize()
     }
 }
 
@@ -219,6 +245,124 @@ fn build_pattern_table<const L: usize, C: PatternCode>(
     table
 }
 
+fn build_dense_table<const L: usize, C: PatternCode>(
+    words: &[u8],
+    candidates: &[u32],
+    guess_pool: &[u32],
+) -> DenseTable<C> {
+    DenseTable {
+        data: build_pattern_table::<L, C>(words, candidates, guess_pool),
+        candidates: candidates.len(),
+    }
+}
+
+/// Six-letter bucket IDs need only 9 bits after sparsification: on the shipped
+/// data a row has at most 475 distinct bucket ids, counting the shared id for
+/// singleton responses.
+const PACKED_SIX_BITS: usize = 9;
+const PACKED_SIX_SINGLETON: u16 = (1 << PACKED_SIX_BITS) - 1;
+
+/// A 9-bit-per-entry replacement for the dense u16 six-letter pattern table.
+struct PackedTable {
+    words: Vec<u64>,
+    candidates: usize,
+}
+
+impl PatternTable for PackedTable {
+    #[inline(always)]
+    fn get(&self, guess_index: usize, candidate_index: usize) -> usize {
+        let index = guess_index * self.candidates + candidate_index;
+        let bit = (index as u64) * (PACKED_SIX_BITS as u64);
+        let word = (bit >> 6) as usize;
+        let shift = (bit & 63) as u32;
+        let mut value = self.words[word] >> shift;
+        if shift as usize + PACKED_SIX_BITS > 64 {
+            value |= self.words[word + 1] << (64 - shift);
+        }
+        let value = (value & ((1u64 << PACKED_SIX_BITS) - 1)) as u16;
+        if value == PACKED_SIX_SINGLETON {
+            SINGLETON
+        } else {
+            value as usize
+        }
+    }
+}
+
+#[inline]
+fn push_packed_six(words: &mut Vec<u64>, bit_pos: &mut usize, value: u16) {
+    let word = *bit_pos >> 6;
+    let shift = *bit_pos & 63;
+    if word == words.len() {
+        words.push(0);
+    }
+    words[word] |= u64::from(value) << shift;
+    if shift + PACKED_SIX_BITS > 64 {
+        if word + 1 == words.len() {
+            words.push(0);
+        }
+        words[word + 1] |= u64::from(value) >> (64 - shift);
+    }
+    *bit_pos += PACKED_SIX_BITS;
+}
+
+/// Build the six-letter table in two sparse alphabets.  Each row's raw pattern
+/// codes are remapped to dense bucket ids, with bucket 0 reserved for the
+/// all-green response.  Response patterns that occur for exactly one candidate
+/// share one sentinel id: they are all terminal one-candidate branches and the
+/// solver only needs their count, not their identity.  The resulting alphabet
+/// fits in 9 bits instead of the dense table's 16, and the bitstream is packed
+/// at exactly 9 bits per entry.
+fn build_packed_six(words: &[u8], candidates: &[u32], guess_pool: &[u32]) -> PackedTable {
+    let a = candidates.len();
+    let g = guess_pool.len();
+    let total_bits = a * g * PACKED_SIX_BITS;
+    let mut packed = Vec::with_capacity((total_bits + 63) / 64);
+    let mut bit_pos = 0usize;
+
+    let mut codes = vec![0u16; a];
+    let mut freq = vec![0u16; pattern_count::<6>()];
+    let mut remap = vec![0u16; pattern_count::<6>()];
+
+    for &guess_id in guess_pool {
+        let guess = word_array::<6>(words, guess_id);
+        freq.fill(0);
+        for (c_index, &candidate_id) in candidates.iter().enumerate() {
+            let answer = word_array::<6>(words, candidate_id);
+            let code = pattern_code::<6, u16>(&guess, &answer);
+            codes[c_index] = code;
+            freq[code as usize] += 1;
+        }
+
+        remap.fill(0);
+        let mut next = 1u16;
+        for code in 1..pattern_count::<6>() {
+            if freq[code] > 1 {
+                remap[code] = next;
+                next += 1;
+            }
+        }
+        assert!(next <= PACKED_SIX_SINGLETON);
+
+        for &code in &codes {
+            let id = if code == 0 {
+                0
+            } else if freq[code as usize] == 1 {
+                PACKED_SIX_SINGLETON
+            } else {
+                remap[code as usize]
+            };
+            push_packed_six(&mut packed, &mut bit_pos, id);
+        }
+    }
+
+    debug_assert_eq!(bit_pos, total_bits);
+    debug_assert_eq!(packed.len(), (total_bits + 63) / 64);
+    PackedTable {
+        words: packed,
+        candidates: a,
+    }
+}
+
 #[inline]
 fn endgame_two(state: &[u16], candidate_globals: &[u32], guess_rank: &[u16]) -> (f64, u32) {
     let mut best = state[0];
@@ -233,12 +377,11 @@ fn endgame_two(state: &[u16], candidate_globals: &[u32], guess_rank: &[u16]) -> 
 }
 
 #[inline]
-fn endgame_three<C: PatternCode>(
+fn endgame_three<T: PatternTable>(
     state: &[u16],
     candidate_globals: &[u32],
     guess_rank: &[u16],
-    table: &[C],
-    a: usize,
+    table: &T,
 ) -> (f64, u32) {
     let mut best: Option<u16> = None;
     let mut best_rank = NONE;
@@ -252,9 +395,11 @@ fn endgame_three<C: PatternCode>(
             1 => (state[0], state[2]),
             _ => (state[0], state[1]),
         };
-        let p1 = table[column * a + other1 as usize];
-        let p2 = table[column * a + other2 as usize];
-        if p1 != p2 {
+        let p1 = table.get(column, other1 as usize);
+        let p2 = table.get(column, other2 as usize);
+        // Two different candidates cannot share a globally singleton pattern,
+        // so two SINGLETON values here still mean the guess distinguishes them.
+        if p1 != p2 || p1 == SINGLETON {
             let rank = guess_rank[candidate_global as usize];
             if rank < best_rank {
                 best_rank = rank;
@@ -278,10 +423,10 @@ fn endgame_three<C: PatternCode>(
     }
 }
 
-fn fast_opt<const L: usize, C: PatternCode>(
+fn fast_opt<const L: usize, T: PatternTable>(
     state: Vec<u16>,
     pool: &[u16],
-    table: &[C],
+    table: &T,
     a: usize,
     candidate_globals: &[u32],
     guess_globals: &[u32],
@@ -312,7 +457,7 @@ fn fast_opt<const L: usize, C: PatternCode>(
         return value;
     }
     if all_candidates_in_pool && n == 3 {
-        let value = endgame_three(&state, candidate_globals, guess_rank, table, a);
+        let value = endgame_three(&state, candidate_globals, guess_rank, table);
         memo.insert(state, value);
         return value;
     }
@@ -327,6 +472,7 @@ fn fast_opt<const L: usize, C: PatternCode>(
     let mut sumsqs = vec![0u32; m];
     let mut bucket_count = vec![0u16; m];
     let mut has_green = vec![false; m];
+    let mut singleton_counts = vec![0u16; m];
     let mut counts = vec![0u16; pattern_count::<L>()];
 
     let mut informative: Vec<usize> = Vec::with_capacity(m);
@@ -336,10 +482,16 @@ fn fast_opt<const L: usize, C: PatternCode>(
         counts.fill(0);
         let mut buckets = 0u16;
         let mut sumsq = 0u32;
-        let base = column as usize * a;
+        let mut singletons = 0u16;
 
         for &row in &state {
-            let code = table[base + row as usize].as_usize();
+            let code = table.get(column as usize, row as usize);
+            if code == SINGLETON {
+                singletons += 1;
+                buckets += 1;
+                sumsq += 1;
+                continue;
+            }
             let previous = counts[code];
             if previous == 0 {
                 buckets += 1;
@@ -350,6 +502,7 @@ fn fast_opt<const L: usize, C: PatternCode>(
 
         sumsqs[j] = sumsq;
         bucket_count[j] = buckets;
+        singleton_counts[j] = singletons;
         has_green[j] = counts[0] > 0;
 
         if buckets > 1 {
@@ -409,11 +562,13 @@ fn fast_opt<const L: usize, C: PatternCode>(
         }
 
         let column = pool[j];
-        let base = column as usize * a;
         used.clear();
 
         for &row in &state {
-            let code = table[base + row as usize].as_usize();
+            let code = table.get(column as usize, row as usize);
+            if code == SINGLETON {
+                continue;
+            }
             if buckets[code].is_empty() {
                 used.push(code as u16);
             }
@@ -422,8 +577,9 @@ fn fast_opt<const L: usize, C: PatternCode>(
 
         let all_green = buckets[0].len();
         let non_green_count = n - all_green;
-        let non_green_buckets = used.len() - if all_green > 0 { 1 } else { 0 };
+        let non_green_buckets = bucket_count[j] as usize - if all_green > 0 { 1 } else { 0 };
         let mut remaining_lb = (2.0 * non_green_count as f64 - non_green_buckets as f64) / nf;
+        let singleton_cost = f64::from(singleton_counts[j]) / nf;
         let mut partial = 1.0;
         let mut aborted = false;
 
@@ -449,7 +605,7 @@ fn fast_opt<const L: usize, C: PatternCode>(
             let bucket_lb = (kf / nf) * (2.0 - 1.0 / kf);
 
             let sub: Vec<u16> = bucket.clone();
-            let (sub_cost, _) = fast_opt::<L, C>(
+            let (sub_cost, _) = fast_opt::<L, T>(
                 sub,
                 &filtered_pool,
                 table,
@@ -468,6 +624,10 @@ fn fast_opt<const L: usize, C: PatternCode>(
                 aborted = true;
                 break;
             }
+        }
+
+        if !aborted {
+            partial += singleton_cost;
         }
 
         for &code in &used {
@@ -511,10 +671,10 @@ fn compare_rank(
 /// Like `fast_opt`, but returns up to `top_k` root guesses ordered by expected
 /// cost, then word familiarity rank, then SCOWL source level, then word id.
 /// Recursive subproblems still use the single-best solver.
-fn fast_opt_top<const L: usize, C: PatternCode>(
+fn fast_opt_top<const L: usize, T: PatternTable>(
     state: Vec<u16>,
     pool: &[u16],
-    table: &[C],
+    table: &T,
     a: usize,
     candidate_globals: &[u32],
     guess_globals: &[u32],
@@ -557,6 +717,7 @@ fn fast_opt_top<const L: usize, C: PatternCode>(
     let mut sumsqs = vec![0u32; m];
     let mut bucket_count = vec![0u16; m];
     let mut has_green = vec![false; m];
+    let mut singleton_counts = vec![0u16; m];
     let mut counts = vec![0u16; pattern_count::<L>()];
 
     let mut informative: Vec<usize> = Vec::with_capacity(m);
@@ -566,10 +727,16 @@ fn fast_opt_top<const L: usize, C: PatternCode>(
         counts.fill(0);
         let mut buckets = 0u16;
         let mut sumsq = 0u32;
-        let base = column as usize * a;
+        let mut singletons = 0u16;
 
         for &row in &state {
-            let code = table[base + row as usize].as_usize();
+            let code = table.get(column as usize, row as usize);
+            if code == SINGLETON {
+                singletons += 1;
+                buckets += 1;
+                sumsq += 1;
+                continue;
+            }
             let previous = counts[code];
             if previous == 0 {
                 buckets += 1;
@@ -580,6 +747,7 @@ fn fast_opt_top<const L: usize, C: PatternCode>(
 
         sumsqs[j] = sumsq;
         bucket_count[j] = buckets;
+        singleton_counts[j] = singletons;
         has_green[j] = counts[0] > 0;
 
         if buckets > 1 {
@@ -647,11 +815,13 @@ fn fast_opt_top<const L: usize, C: PatternCode>(
             continue;
         }
 
-        let base = column as usize * a;
         used.clear();
 
         for &row in &state {
-            let code = table[base + row as usize].as_usize();
+            let code = table.get(column as usize, row as usize);
+            if code == SINGLETON {
+                continue;
+            }
             if buckets[code].is_empty() {
                 used.push(code as u16);
             }
@@ -660,8 +830,9 @@ fn fast_opt_top<const L: usize, C: PatternCode>(
 
         let all_green = buckets[0].len();
         let non_green_count = n - all_green;
-        let non_green_buckets = used.len() - if all_green > 0 { 1 } else { 0 };
+        let non_green_buckets = bucket_count[j] as usize - if all_green > 0 { 1 } else { 0 };
         let mut remaining_lb = (2.0 * non_green_count as f64 - non_green_buckets as f64) / nf;
+        let singleton_cost = f64::from(singleton_counts[j]) / nf;
         let mut partial = 1.0;
         let mut aborted = false;
 
@@ -687,7 +858,7 @@ fn fast_opt_top<const L: usize, C: PatternCode>(
             let bucket_lb = (kf / nf) * (2.0 - 1.0 / kf);
 
             let sub: Vec<u16> = bucket.clone();
-            let (sub_cost, _) = fast_opt::<L, C>(
+            let (sub_cost, _) = fast_opt::<L, T>(
                 sub,
                 &filtered_pool,
                 table,
@@ -706,6 +877,10 @@ fn fast_opt_top<const L: usize, C: PatternCode>(
                 aborted = true;
                 break;
             }
+        }
+
+        if !aborted {
+            partial += singleton_cost;
         }
 
         for &code in &used {
@@ -814,7 +989,7 @@ pub unsafe extern "C" fn solve(
     out_capacity: u32,
 ) -> i32 {
     unsafe {
-        solve_impl::<5, u8>(
+        solve_impl::<5, u8, DenseTable<u8>>(
             words_ptr,
             word_count,
             tier40_ptr,
@@ -825,6 +1000,7 @@ pub unsafe extern "C" fn solve(
             history_len,
             out_ptr,
             out_capacity,
+            build_dense_table::<5, u8>,
         )
     }
 }
@@ -853,7 +1029,7 @@ pub unsafe extern "C" fn solve6(
     out_capacity: u32,
 ) -> i32 {
     unsafe {
-        solve_impl::<6, u16>(
+        solve_impl::<6, u16, PackedTable>(
             words_ptr,
             word_count,
             tier40_ptr,
@@ -864,11 +1040,12 @@ pub unsafe extern "C" fn solve6(
             history_len,
             out_ptr,
             out_capacity,
+            build_packed_six,
         )
     }
 }
 
-unsafe fn solve_impl<const L: usize, C: PatternCode>(
+unsafe fn solve_impl<const L: usize, C: PatternCode, T: PatternTable>(
     words_ptr: *const u8,
     word_count: u32,
     tier40_ptr: *const u8,
@@ -879,6 +1056,7 @@ unsafe fn solve_impl<const L: usize, C: PatternCode>(
     history_len: u32,
     out_ptr: *mut u32,
     out_capacity: u32,
+    build_table: fn(&[u8], &[u32], &[u32]) -> T,
 ) -> i32 {
     let stride = L + C::BYTES;
     if words_ptr.is_null()
@@ -950,7 +1128,7 @@ unsafe fn solve_impl<const L: usize, C: PatternCode>(
         return pack_result(STATUS_INVALID, stage, 0);
     }
 
-    let table = build_pattern_table::<L, C>(words, &candidates, &guess_pool);
+    let table = build_table(words, &candidates, &guess_pool);
 
     let mut guess_rank = vec![NONE; n];
     for (index, &guess_id) in guess_pool.iter().enumerate() {
@@ -969,7 +1147,7 @@ unsafe fn solve_impl<const L: usize, C: PatternCode>(
         candidate_mask[(candidate / 8) as usize] |= 1u8 << (candidate % 8);
     }
 
-    let mut results = fast_opt_top::<L, C>(
+    let mut results = fast_opt_top::<L, T>(
         root_state.clone(),
         &root_pool,
         &table,
@@ -1001,7 +1179,7 @@ unsafe fn solve_impl<const L: usize, C: PatternCode>(
             mask_bit(&candidate_mask, *guess_id) || *cost < best_candidate_cost - EPS
         });
     } else {
-        let candidate_results = fast_opt_top::<L, C>(
+        let candidate_results = fast_opt_top::<L, T>(
             root_state,
             &root_pool,
             &table,
@@ -1146,5 +1324,51 @@ mod tests {
         check_words::<6>(&["salter", "eeriee", "geesee", "banana", "ananas", "decode"]);
         assert_eq!(pattern_count::<5>(), 243);
         assert_eq!(pattern_count::<6>(), 729);
+    }
+
+    #[test]
+    fn packed_six_preserves_pattern_partitions() {
+        let words: &[&str] = &[
+            "salter", "alerts", "alters", "caries", "tiroes", "paries", "lories", "aahing",
+            "achene", "aphony", "banana", "ananas", "decode", "eeriee", "geesee", "abates",
+            "acutes", "abuser",
+        ];
+        let flat: Vec<u8> = words.iter().flat_map(|word| word.bytes()).collect();
+        let ids: Vec<u32> = (0..words.len() as u32).collect();
+        let packed = build_packed_six(&flat, &ids, &ids);
+
+        for g in 0..words.len() {
+            let guess = word_array::<6>(&flat, g as u32);
+            let mut freq = vec![0u16; pattern_count::<6>()];
+            let mut raw = Vec::with_capacity(words.len());
+            for c in 0..words.len() {
+                let code = pattern_code::<6, u16>(&guess, &word_array::<6>(&flat, c as u32));
+                raw.push(code as usize);
+                freq[code as usize] += 1;
+            }
+            for c in 0..words.len() {
+                let id = packed.get(g, c);
+                if raw[c] == 0 {
+                    assert_eq!(id, 0);
+                } else if freq[raw[c]] == 1 {
+                    assert_eq!(id, SINGLETON);
+                } else {
+                    assert_ne!(id, SINGLETON);
+                    assert_ne!(id, 0);
+                }
+            }
+            for c1 in 0..words.len() {
+                for c2 in c1 + 1..words.len() {
+                    let equal_raw = raw[c1] == raw[c2];
+                    let equal_packed = packed.get(g, c1) == packed.get(g, c2);
+                    if equal_raw {
+                        assert!(equal_packed);
+                        assert_ne!(packed.get(g, c1), SINGLETON);
+                    } else if equal_packed {
+                        assert_eq!(packed.get(g, c1), SINGLETON);
+                    }
+                }
+            }
+        }
     }
 }
