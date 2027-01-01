@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Wordle Solver GUI</title>
-<link rel="stylesheet" href="./styles.css">
+<link rel="stylesheet" href="./styles.css?v=__VERSION__">
 </head>
 <body>
   <div class="app">
@@ -20,18 +20,18 @@
     </div>
 
     <div class="right-panel">
-      <div>
+      <button id="nextBtn" type="button">Next</button>
+      <button id="resetBtn" type="button">Reset</button>
+      <div class="length-control">
         <label class="panel-title" for="lengthSelect">Number of Letters</label>
         <select id="lengthSelect" class="length-select" aria-label="Number of letters">
           <option value="5">5 letters</option>
           <option value="6">6 letters</option>
         </select>
       </div>
-      <button id="nextBtn" type="button">Next</button>
-      <button id="resetBtn" type="button">Reset</button>
     </div>
   </div>
 
-  <script src="./app.js" defer></script>
+  <script src="./app.js?v=__VERSION__" defer></script>
 </body>
 </html>

@@ -119,13 +119,15 @@ body {
   gap: 12px;
   padding-top: 28px;
 }
-button {
+button, .length-select {
   width: 100%;
   padding: 14px 18px;
   border: none;
   border-radius: 8px;
+  font-family: inherit;
   font-size: 16px;
   font-weight: 700;
+  line-height: 1.25;
   cursor: pointer;
 }
 #nextBtn {
@@ -140,21 +142,25 @@ button {
   background: #e5e7eb;
   color: #111827;
 }
-.length-select {
-  width: 100%;
-  padding: 10px 12px;
-  border: 2px solid #d1d5db;
-  border-radius: 8px;
-  background: #ffffff;
-  color: #374151;
-  font-size: 16px;
-  font-weight: 700;
-  cursor: pointer;
+.length-control {
+  margin-top: 4px;
 }
-.length-select:hover,
-.length-select:focus {
-  border-color: #93c5fd;
-  outline: none;
+.length-select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 40px;
+  padding-left: 40px;
+  background: #e5e7eb url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5 6 6.5 11 1.5' fill='none' stroke='%23111827' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 18px center / 12px 8px;
+  color: #111827;
+  text-align: center;
+  text-align-last: center;
+}
+.length-select:hover {
+  background-color: #d1d5db;
+}
+.length-select:focus-visible {
+  outline: 3px solid #93c5fd;
+  outline-offset: 2px;
 }
 #status {
   min-height: 22px;

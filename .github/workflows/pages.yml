@@ -37,6 +37,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Stamp cache-busting asset version
+        run: sed -i "s/__VERSION__/${GITHUB_SHA}/g" site/index.html
+
       - name: Build word data
         run: python3 tools/build_data.py
 

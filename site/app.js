@@ -5,6 +5,7 @@ const INITIAL_GUESSES = {
   6: ["salter"],
 };
 const WORD_LENGTHS = [5, 6];
+const ASSET_VERSION = new URL(document.currentScript.src).searchParams.get("v") || "";
 
 let wordLength = 5;
 let rows = [];
@@ -151,7 +152,8 @@ function onWorkerError(event) {
 function startWorker(length) {
   if (worker !== null) worker.terminate();
   fatalShown = false;
-  worker = new Worker("./solver-worker.js");
+  const versionQuery = ASSET_VERSION ? "?v=" + encodeURIComponent(ASSET_VERSION) : "";
+  worker = new Worker("./solver-worker.js" + versionQuery);
   worker.addEventListener("message", onWorkerMessage);
   worker.addEventListener("error", onWorkerError);
   worker.postMessage({ type: "load", length });

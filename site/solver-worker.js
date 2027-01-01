@@ -8,6 +8,8 @@
 
 const TOP_GUESSES = 5;
 const WORD_LENGTHS = [5, 6];
+const ASSET_VERSION = new URL(self.location.href).searchParams.get("v") || "";
+const VERSION_QUERY = ASSET_VERSION ? "?v=" + encodeURIComponent(ASSET_VERSION) : "";
 
 let kernelPromise = null;
 let kernelLength = 0;
@@ -31,12 +33,12 @@ async function initialise(length) {
   }
   const dataDirectory = "./data/" + length + "/";
   const [wordsResponse, tier40Response, tier70Response, levelResponse, familiarityResponse, wasmResponse] = await Promise.all([
-    fetch(dataDirectory + "words.bin"),
-    fetch(dataDirectory + "tier40.bin"),
-    fetch(dataDirectory + "tier70.bin"),
-    fetch(dataDirectory + "level.bin"),
-    fetch(dataDirectory + "familiarity.bin"),
-    fetch("./solver.wasm"),
+    fetch(dataDirectory + "words.bin" + VERSION_QUERY),
+    fetch(dataDirectory + "tier40.bin" + VERSION_QUERY),
+    fetch(dataDirectory + "tier70.bin" + VERSION_QUERY),
+    fetch(dataDirectory + "level.bin" + VERSION_QUERY),
+    fetch(dataDirectory + "familiarity.bin" + VERSION_QUERY),
+    fetch("./solver.wasm" + VERSION_QUERY),
   ]);
 
   for (const response of [wordsResponse, tier40Response, tier70Response, levelResponse, familiarityResponse, wasmResponse]) {
